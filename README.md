@@ -196,6 +196,27 @@ counts for available data and hardware. Checkpoints are selected by
 signer-disjoint validation loss (always computed with batch-hard mining so
 warm-up and fine-tune losses are comparable) and written to `checkpoints/stage3/best_model.pt`.
 
+### Try a trained checkpoint in Streamlit
+
+The demo loads a trained checkpoint; it does not train or fine-tune the model.
+Download `best_model.pt` from the Kaggle output or extract it from the run's
+`artifacts_ref2_seeds.tar.gz`, then launch:
+
+```bash
+SIGNATURE_CHECKPOINT=/path/to/ckpt_seed42/best_model.pt \
+  streamlit run streamlit_app.py
+```
+
+Upload one or two cropped genuine references and one cropped test signature (not full
+cheque images). Use the reference uploader's `+` control to add a second file without
+replacing the first. The model averages the query's cosine similarity to the uploaded
+references. Raw images are preprocessed with production-v2 by default. Binary
+black/white preprocessing is an experimental option and is off by default because the
+model was trained on grayscale inputs. The displayed score is a linear display of
+cosine similarity, not a probability. The default threshold was derived using two
+references; one-reference use needs separate validation calibration, and neither
+threshold should be treated as production-calibrated.
+
 Run the focused checks with:
 
 ```bash

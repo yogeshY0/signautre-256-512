@@ -5,4 +5,5 @@ opencv-python>=4.8
 scikit-learn>=1.4
 albumentations>=1.4
 Pillow>=10.0
+streamlit>=1.35
 tqdm>=4.66
