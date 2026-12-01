@@ -14,18 +14,22 @@ from typing import Literal, Sequence
 
 import numpy as np
 import torch
+from torch import nn
 from torch.utils.data import DataLoader
 
 from training.augment import SignatureAugment
 from scoring.reference_selection import MODES
-from training.protocol import skilled_eer
+from training.protocol import skilled_eer, skilled_frr_at_far
 from training.stage3_metric_learning import (
+    HardNegativeBank,
     PKBatchSampler,
     SignatureDataset,
     SignatureRecord,
     SiameseSignatureModel,
+    build_hard_negative_bank,
     embed_records,
     load_manifest,
+    separate_negative_triplet_loss,
     triplet_loss,
 )
 
@@ -39,17 +43,42 @@ def _device_from_argument(value: str) -> torch.device:
 
 
 def _run_epoch(
-    model: SiameseSignatureModel,
+    model: nn.Module,
     loader: DataLoader,
     device: torch.device,
     *,
     mining: Literal["semi-hard", "batch-hard"],
     margin: float,
+    negative_loss_mode: Literal["baseline", "separate"] = "baseline",
+    skilled_loss_weight: float = 1.0,
+    random_loss_weight: float = 1.0,
+    hard_negative_bank: HardNegativeBank | None = None,
     optimizer: torch.optim.Optimizer | None = None,
 ) -> dict[str, float]:
     training = optimizer is not None
+    if negative_loss_mode == "baseline" and hard_negative_bank is not None:
+        raise ValueError("hard-negative mining requires separate negative-loss mode")
     model.train(training)
-    totals = {"loss": 0.0, "mean_positive": 0.0, "mean_negative": 0.0, "active_fraction": 0.0}
+    totals: dict[str, float] = {}
+    category_totals: dict[str, float] = {}
+    category_anchor_totals: dict[str, float] = {}
+    observed_category_metrics: set[str] = set()
+    count_metrics = {
+        "anchors_with_skilled",
+        "anchors_with_random",
+        "active_skilled_triplets",
+        "active_random_triplets",
+        "anchors_with_mined_skilled",
+        "anchors_with_mined_random",
+    }
+    category_metrics = {
+        "loss_skilled": "anchors_with_skilled",
+        "mean_negative_skilled": "anchors_with_skilled",
+        "active_fraction_skilled": "anchors_with_skilled",
+        "loss_random": "anchors_with_random",
+        "mean_negative_random": "anchors_with_random",
+        "active_fraction_random": "anchors_with_random",
+    }
     batch_count = 0
 
     for images, signer_ids, is_forgery in loader:
@@ -61,13 +90,27 @@ def _run_epoch(
 
         with torch.set_grad_enabled(training):
             embeddings = model(images)
-            loss, metrics = triplet_loss(
-                embeddings,
-                signer_ids,
-                is_forgery,
-                margin=margin,
-                mining=mining,
-            )
+            if negative_loss_mode == "baseline":
+                loss, metrics = triplet_loss(
+                    embeddings,
+                    signer_ids,
+                    is_forgery,
+                    margin=margin,
+                    mining=mining,
+                )
+            elif negative_loss_mode == "separate":
+                loss, metrics = separate_negative_triplet_loss(
+                    embeddings,
+                    signer_ids,
+                    is_forgery,
+                    margin=margin,
+                    mining=mining,
+                    skilled_weight=skilled_loss_weight,
+                    random_weight=random_loss_weight,
+                    hard_negative_bank=hard_negative_bank,
+                )
+            else:
+                raise ValueError(f"unsupported negative loss mode: {negative_loss_mode}")
             if training:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(
@@ -76,14 +119,35 @@ def _run_epoch(
                 )
                 optimizer.step()
 
-        totals["loss"] += loss.detach().item()
+        totals["loss"] = totals.get("loss", 0.0) + loss.detach().item()
         for name, value in metrics.items():
-            totals[name] += value.item()
+            metric_value = value.item()
+            if name in category_metrics:
+                observed_category_metrics.add(name)
+                count_name = category_metrics[name]
+                count = metrics[count_name].item()
+                if count:
+                    category_totals[name] = (
+                        category_totals.get(name, 0.0) + metric_value * count
+                    )
+                    category_anchor_totals[name] = (
+                        category_anchor_totals.get(name, 0.0) + count
+                    )
+            else:
+                totals[name] = totals.get(name, 0.0) + metric_value
         batch_count += 1
 
     if batch_count == 0:
         raise RuntimeError("data loader produced no batches")
-    return {name: value / batch_count for name, value in totals.items()}
+    result = {
+        name: value if name in count_metrics else value / batch_count
+        for name, value in totals.items()
+    }
+    result.update({
+        name: category_totals.get(name, 0.0) / category_anchor_totals.get(name, 1.0)
+        for name in observed_category_metrics
+    })
+    return result
 
 
 def _set_seed(seed: int, device: torch.device) -> None:
@@ -172,6 +236,79 @@ def _validation_skilled_eer(
         image_height=image_height,
         image_width=image_width,
     )
+
+
+def _validation_frr_at_far(
+    model: SiameseSignatureModel,
+    records: Sequence[SignatureRecord],
+    references: int,
+    target_far: float,
+    device: torch.device,
+    *,
+    already_preprocessed: bool,
+    image_height: int,
+    image_width: int,
+    batch_size: int,
+    workers: int = 0,
+    reference_selection: str = "first",
+    ink: str = "auto",
+) -> tuple[float, float, float]:
+    """Return validation ``(FRR, threshold, achieved FAR)`` at a fixed FAR budget."""
+    embeddings = embed_records(
+        model,
+        records,
+        already_preprocessed=already_preprocessed,
+        device=device,
+        batch_size=batch_size,
+        workers=workers,
+        image_height=image_height,
+        image_width=image_width,
+    )
+    return skilled_frr_at_far(
+        records,
+        embeddings,
+        references,
+        target_far,
+        reference_selection=reference_selection,
+        already_preprocessed=already_preprocessed,
+        ink=ink,
+        image_height=image_height,
+        image_width=image_width,
+    )
+
+
+def _refresh_hard_negative_bank(
+    model: SiameseSignatureModel,
+    train_records: Sequence[SignatureRecord],
+    signer_to_index: dict[str, int],
+    device: torch.device,
+    *,
+    already_preprocessed: bool,
+    image_height: int,
+    image_width: int,
+    batch_size: int,
+    workers: int,
+    top_k: int,
+) -> HardNegativeBank:
+    """Refresh mined candidates from training records only."""
+    if any(record.split.lower() != "train" for record in train_records):
+        raise ValueError("hard-negative mining input must contain training records only")
+    embeddings = embed_records(
+        model,
+        train_records,
+        already_preprocessed=already_preprocessed,
+        device=device,
+        batch_size=batch_size,
+        workers=workers,
+        image_height=image_height,
+        image_width=image_width,
+    )
+    return build_hard_negative_bank(
+        train_records,
+        embeddings,
+        signer_to_index,
+        top_k=top_k,
+    ).to(device)
 
 
 def _require_existing_images(*groups: Sequence[SignatureRecord]) -> None:
@@ -268,6 +405,27 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--genuine-per-signer", type=int, default=4)
     parser.add_argument("--forgeries-per-signer", type=int, default=2)
     parser.add_argument(
+        "--negative-loss-mode",
+        choices=("baseline", "separate"),
+        default="baseline",
+        help="Keep the combined baseline loss or separate skilled and random negatives",
+    )
+    parser.add_argument("--skilled-loss-weight", type=float, default=1.0)
+    parser.add_argument("--random-loss-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--hard-negative-mining",
+        action="store_true",
+        help="Mine separate skilled/random candidates from train rows only",
+    )
+    parser.add_argument("--hard-mining-top-k", type=int, default=5)
+    parser.add_argument("--hard-mining-refresh-epochs", type=int, default=5)
+    parser.add_argument(
+        "--hard-mining-start-epoch",
+        type=int,
+        default=1,
+        help="First refresh is after this global epoch; the bank is used next epoch",
+    )
+    parser.add_argument(
         "--balance-datasets",
         action="store_true",
         help=(
@@ -289,9 +447,18 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--select-by",
-        choices=("eer", "loss"),
+        choices=("eer", "frr-at-far", "loss"),
         default="eer",
-        help="Validation metric that picks the best checkpoint (default: skilled EER)",
+        help=(
+            "Validation metric that picks the best checkpoint: skilled EER, loss, "
+            "or FRR at --selection-target-far"
+        ),
+    )
+    parser.add_argument(
+        "--selection-target-far",
+        type=float,
+        default=0.03,
+        help="Skilled FAR budget used when --select-by frr-at-far (default: 0.03)",
     )
     parser.add_argument(
         "--references",
@@ -337,6 +504,27 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
+def _training_config(args: argparse.Namespace) -> dict[str, object]:
+    """Return training settings persisted with each selected checkpoint."""
+    return {
+        "negative_loss_mode": args.negative_loss_mode,
+        "skilled_loss_weight": args.skilled_loss_weight,
+        "random_loss_weight": args.random_loss_weight,
+        "select_by": args.select_by,
+        "selection_target_far": args.selection_target_far,
+        "margin": args.margin,
+        "signers_per_batch": args.signers_per_batch,
+        "genuine_per_signer": args.genuine_per_signer,
+        "forgeries_per_signer": args.forgeries_per_signer,
+        "warmup_mining": "semi-hard",
+        "fine_tune_mining": "batch-hard",
+        "hard_negative_mining": args.hard_negative_mining,
+        "hard_mining_top_k": args.hard_mining_top_k,
+        "hard_mining_refresh_epochs": args.hard_mining_refresh_epochs,
+        "hard_mining_start_epoch": args.hard_mining_start_epoch,
+    }
+
+
 def main() -> None:
     args = _parse_args()
     if args.phase1_epochs < 0 or args.phase2_epochs < 0:
@@ -347,8 +535,34 @@ def main() -> None:
         raise ValueError("workers cannot be negative")
     if args.margin <= 0:
         raise ValueError("margin must be positive")
+    if args.skilled_loss_weight < 0 or args.random_loss_weight < 0:
+        raise ValueError("negative-loss weights cannot be negative")
+    if (
+        args.negative_loss_mode == "separate"
+        and args.skilled_loss_weight == 0
+        and args.random_loss_weight == 0
+    ):
+        raise ValueError(
+            "at least one of --skilled-loss-weight or --random-loss-weight must be positive"
+        )
+    if args.hard_negative_mining and args.negative_loss_mode != "separate":
+        raise ValueError("--hard-negative-mining requires --negative-loss-mode separate")
+    if args.hard_mining_top_k < 1:
+        raise ValueError("--hard-mining-top-k must be positive")
+    if args.hard_mining_refresh_epochs < 1:
+        raise ValueError("--hard-mining-refresh-epochs must be positive")
+    if args.hard_mining_start_epoch < 1:
+        raise ValueError("--hard-mining-start-epoch must be at least 1")
+    total_epochs = args.phase1_epochs + args.phase2_epochs
+    if args.hard_negative_mining and args.hard_mining_start_epoch >= total_epochs:
+        raise ValueError(
+            "--hard-mining-start-epoch must be less than total training epochs "
+            "so the refreshed bank can be used"
+        )
     if args.references < 1:
         raise ValueError("references must be at least 1")
+    if not 0.0 < args.selection_target_far < 1.0:
+        raise ValueError("--selection-target-far must be strictly between 0 and 1")
     if args.eval_batch_size < 1:
         raise ValueError("eval-batch-size must be positive")
     if args.patience < 0:
@@ -469,11 +683,14 @@ def main() -> None:
 
     print(f"Using device: {device}")
     model = SiameseSignatureModel(pretrained=not args.no_pretrained).to(device)
+    hard_negative_bank: HardNegativeBank | None = None
+    last_hard_mining_epoch: int | None = None
     args.output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = args.output_dir / "best_model.pt"
     best_selection = math.inf
     best_validation_loss = math.inf
     best_validation_eer: float | None = None
+    best_validation_frr_at_target_far: float | None = None
 
     phases: list[tuple[str, int, float, Literal["semi-hard", "batch-hard"]]] = [
         ("warmup", args.phase1_epochs, 1e-3, "semi-hard"),
@@ -514,6 +731,10 @@ def main() -> None:
                 device,
                 mining=mining,
                 margin=args.margin,
+                negative_loss_mode=args.negative_loss_mode,
+                skilled_loss_weight=args.skilled_loss_weight,
+                random_loss_weight=args.random_loss_weight,
+                hard_negative_bank=hard_negative_bank,
                 optimizer=optimizer,
             )
             # Validate with batch-hard in every phase: semi-hard and batch-hard
@@ -524,12 +745,16 @@ def main() -> None:
                 device,
                 mining="batch-hard",
                 margin=args.margin,
+                negative_loss_mode=args.negative_loss_mode,
+                skilled_loss_weight=args.skilled_loss_weight,
+                random_loss_weight=args.random_loss_weight,
             )
             # Skilled-forgery EER is the metric that matters, so it can pick the
             # checkpoint instead of the triplet loss, whose scale also changes between
             # the semi-hard and batch-hard phases.
             validation_eer: float | None = None
             selection_value = validation_metrics["loss"]
+            validation_operating_point: dict[str, float] | None = None
             if args.select_by == "eer":
                 validation_eer = _validation_skilled_eer(
                     model,
@@ -545,6 +770,29 @@ def main() -> None:
                     ink=args.ink,
                 )
                 selection_value = validation_eer
+            elif args.select_by == "frr-at-far":
+                validation_frr, validation_threshold, validation_far = (
+                    _validation_frr_at_far(
+                        model,
+                        validation_records,
+                        args.references,
+                        args.selection_target_far,
+                        device,
+                        already_preprocessed=args.already_preprocessed,
+                        image_height=args.image_height,
+                        image_width=args.image_width,
+                        batch_size=args.eval_batch_size,
+                        workers=args.workers,
+                        reference_selection=args.reference_selection,
+                        ink=args.ink,
+                    )
+                )
+                validation_operating_point = {
+                    "frr": validation_frr,
+                    "threshold": validation_threshold,
+                    "far": validation_far,
+                }
+                selection_value = validation_frr
 
             epoch_seconds = time.perf_counter() - epoch_start
             elapsed_seconds = time.perf_counter() - run_start
@@ -560,6 +808,7 @@ def main() -> None:
                         "train": train_metrics,
                         "validation": validation_metrics,
                         "validation_eer_skilled": validation_eer,
+                        "validation_operating_point_at_target_far": validation_operating_point,
                         "selected_by": args.select_by,
                         "selection_value": selection_value,
                     }
@@ -571,6 +820,11 @@ def main() -> None:
                 best_selection = selection_value
                 best_validation_loss = validation_metrics["loss"]
                 best_validation_eer = validation_eer
+                best_validation_frr_at_target_far = (
+                    validation_operating_point["frr"]
+                    if validation_operating_point is not None
+                    else None
+                )
                 torch.save(
                     {
                         "model_state_dict": model.state_dict(),
@@ -579,6 +833,20 @@ def main() -> None:
                         "selection_value": best_selection,
                         "best_validation_loss": best_validation_loss,
                         "best_validation_eer_skilled": best_validation_eer,
+                        "best_validation_frr_at_target_far": (
+                            best_validation_frr_at_target_far
+                        ),
+                        "selection_target_far": args.selection_target_far,
+                        "validation_threshold_at_target_far": (
+                            validation_operating_point["threshold"]
+                            if validation_operating_point is not None
+                            else None
+                        ),
+                        "validation_far_at_target_far": (
+                            validation_operating_point["far"]
+                            if validation_operating_point is not None
+                            else None
+                        ),
                         "epoch": global_epoch,
                         "phase": phase_name,
                         "seed": args.seed,
@@ -602,6 +870,20 @@ def main() -> None:
                         "balance_datasets": args.balance_datasets,
                         "references": args.references,
                         "reference_selection": args.reference_selection,
+                        "training_config": _training_config(args),
+                        "hard_negative_bank": {
+                            "refresh_epoch": last_hard_mining_epoch,
+                            "skilled_candidates": (
+                                hard_negative_bank.skilled_candidate_count
+                                if hard_negative_bank is not None
+                                else 0
+                            ),
+                            "random_candidates": (
+                                hard_negative_bank.random_candidate_count
+                                if hard_negative_bank is not None
+                                else 0
+                            ),
+                        },
                     },
                     checkpoint_path,
                 )
@@ -616,6 +898,36 @@ def main() -> None:
                     f"(best {args.select_by} {best_selection:.4f})"
                 )
                 break
+            if (
+                args.hard_negative_mining
+                and global_epoch >= args.hard_mining_start_epoch
+                and (global_epoch - args.hard_mining_start_epoch)
+                % args.hard_mining_refresh_epochs
+                == 0
+            ):
+                hard_negative_bank = _refresh_hard_negative_bank(
+                    model,
+                    train_records,
+                    signer_to_index,
+                    device,
+                    already_preprocessed=args.already_preprocessed,
+                    image_height=args.image_height,
+                    image_width=args.image_width,
+                    batch_size=args.eval_batch_size,
+                    workers=args.workers,
+                    top_k=args.hard_mining_top_k,
+                )
+                last_hard_mining_epoch = global_epoch
+                print(
+                    json.dumps(
+                        {
+                            "hard_negative_refresh_epoch": global_epoch,
+                            "train_records": len(train_records),
+                            "skilled_candidates": hard_negative_bank.skilled_candidate_count,
+                            "random_candidates": hard_negative_bank.random_candidate_count,
+                        }
+                    )
+                )
 
     best_eer_text = (
         f", val skilled EER {best_validation_eer:.4f}"

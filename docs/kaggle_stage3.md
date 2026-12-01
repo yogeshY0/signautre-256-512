@@ -49,6 +49,41 @@ Fusion is deliberately excluded from this run: the prior validation gain was sma
 was not confirmed on test. The standalone fusion scripts remain limited to their validated
 192x384 input size and reject other sizes.
 
+## Fixed-FAR training experiment
+
+The trainer also supports separate skilled-forgery and other-writer losses. Before using
+it for SigResize, resolve the forgery-to-target identity convention: the local audit
+confirms that manifest IDs match source folder IDs, but cannot independently confirm that
+`Forgery/<id>` means "forgery imitating signer `<id>`." Do not treat that structural
+agreement as proof of the training labels.
+
+Once labels are confirmed, compare the combined-loss baseline with separate-loss runs
+using skilled weights `0.5`, `1.0`, and `2.0`. Keep the manifest, augmentation, sampler,
+reference count, epoch budget, and each seed identical across runs. For example:
+
+```bash
+python -m training.train_siamese \
+  --manifest training_clean/manifest_clean.csv \
+  --image-root training_clean \
+  --already-preprocessed \
+  --image_height 256 --image_width 512 \
+  --negative-loss-mode separate \
+  --skilled-loss-weight 1.0 --random-loss-weight 1.0 \
+  --select-by frr-at-far --selection-target-far 0.03 \
+  --references 2 --reference-selection medoid \
+  --augment --phase1-epochs 5 --phase2-epochs 40 --patience 8 \
+  --seed 42 --output-dir checkpoints/separate_lambda1_seed42
+```
+
+Repeat with the other skilled weights and seeds, changing only the output directory and
+seed. Include a `--negative-loss-mode baseline` run with the same augmentation/settings
+for a controlled baseline. `frr-at-far` selects checkpoints using validation-only skilled
+scores at the configured FAR budget (3% by default in this example); it does not ensure a
+10–15% FRR. After choosing a configuration using validation results, evaluate it once on
+the untouched test split with `training.evaluate --target-far 0.03`. Report both achieved
+FAR and FRR; if FRR is outside 10–15%, the operating requirements are not met. Test
+results are for final assessment only and must not be used to adjust the loss or threshold.
+
 ## Artifacts
 
 The notebook writes three checkpoints, training logs, the dataset validation report,

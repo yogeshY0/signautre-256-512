@@ -1,16 +1,14 @@
 """The one verification protocol shared by training selection and evaluation.
 
-Training picks the checkpoint by the skilled-forgery EER; evaluation reports it. If those
-two code paths built their own enrollment, a change in one could silently make the
-selection metric different from the reported metric. Both therefore call
-:func:`skilled_eer` here, and :func:`training.evaluate._evaluate_split` is tested against
-it on identical embeddings.
+Training may pick the checkpoint by skilled-forgery EER or by FRR at a fixed skilled FAR.
+Sharing the enrollment and scoring protocol keeps checkpoint selection aligned with
+evaluation.
 
-The protocol: the first ``references`` genuine images of each signer are enrolled; a
-query scores as its mean cosine similarity to those references; genuine queries are the
-signer's remaining genuine images; skilled negatives are that signer's forgeries. Random
-negatives are deliberately not built here, because checkpoint selection must not depend
-on the (large) random-pair sample.
+The configured ``references`` genuine images of each signer are enrolled; a query scores
+as its mean cosine similarity to those references; genuine queries are the signer's
+remaining genuine images; skilled negatives are that signer's forgeries. Random negatives
+are deliberately not built here, because checkpoint selection must not depend on the
+(large) random-pair sample.
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ from typing import Sequence
 import numpy as np
 
 from scoring.fusion import enroll_and_build_queries, score_queries
-from scoring.metrics import eer_threshold
+from scoring.metrics import eer_threshold, rates_at_threshold, threshold_at_far
 
 
 def skilled_eer(
@@ -63,3 +61,37 @@ def skilled_eer(
         raise ValueError("skilled EER needs at least one genuine and one skilled query")
     _, value = eer_threshold(genuine, skilled)
     return float(value)
+
+
+def skilled_frr_at_far(
+    records: Sequence[object],
+    embeddings: np.ndarray,
+    references: int,
+    target_far: float,
+    *,
+    reference_selection: str = "first",
+    already_preprocessed: bool = True,
+    ink: str = "auto",
+    image_height: int = 256,
+    image_width: int = 512,
+) -> tuple[float, float, float]:
+    """Return ``(FRR, threshold, achieved FAR)`` at the requested skilled FAR."""
+    enrollment = enroll_and_build_queries(
+        records,
+        references,
+        max_random_queries=0,
+        reference_selection=reference_selection,
+        embeddings=embeddings,
+        already_preprocessed=already_preprocessed,
+        ink=ink,
+        image_height=image_height,
+        image_width=image_width,
+    )
+    scores = score_queries(embeddings, [], enrollment)
+    genuine = scores["deep_genuine"]
+    skilled = scores["deep_skilled"]
+    if genuine.size == 0 or skilled.size == 0:
+        raise ValueError("fixed-FAR selection needs genuine and skilled scores")
+    threshold, achieved_far = threshold_at_far(genuine, skilled, target_far)
+    _, frr = rates_at_threshold(genuine, skilled, threshold)
+    return float(frr), float(threshold), float(achieved_far)

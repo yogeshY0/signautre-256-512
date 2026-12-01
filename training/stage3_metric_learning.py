@@ -37,6 +37,36 @@ class SignatureRecord:
     signer_id: str
     is_forgery: bool
     dataset: str = ""
+    split: str = ""
+
+
+@dataclass(frozen=True)
+class HardNegativeBank:
+    """Detached train-split embeddings for per-signer hard-negative mining."""
+
+    skilled_by_signer: dict[int, Tensor]
+    random_by_signer: dict[int, Tensor]
+
+    @property
+    def skilled_candidate_count(self) -> int:
+        return sum(len(embeddings) for embeddings in self.skilled_by_signer.values())
+
+    @property
+    def random_candidate_count(self) -> int:
+        return sum(len(embeddings) for embeddings in self.random_by_signer.values())
+
+    def to(self, device: torch.device | str) -> HardNegativeBank:
+        """Move cached embeddings once, avoiding repeated host-to-device copies."""
+        return HardNegativeBank(
+            skilled_by_signer={
+                signer: embeddings.to(device)
+                for signer, embeddings in self.skilled_by_signer.items()
+            },
+            random_by_signer={
+                signer: embeddings.to(device)
+                for signer, embeddings in self.random_by_signer.items()
+            },
+        )
 
 
 def source_group(record: SignatureRecord | object) -> str:
@@ -109,6 +139,7 @@ def load_manifest(
                 is_forgery=_parse_bool(row["is_forgery"], row_number=row_number),
                 # Optional column: evaluation groups its report by it, training ignores it.
                 dataset=(row.get("dataset") or "").strip(),
+                split="val" if split == "validation" else split,
             )
             if split == "train":
                 train.append(record)
@@ -209,12 +240,14 @@ def read_split(
             if row["split"].strip().lower() not in wanted:
                 continue
             path = Path(row["image_path"].strip()).expanduser()
+            split_name = row["split"].strip().lower()
             records.append(
                 SignatureRecord(
                     image_path=(path if path.is_absolute() else image_root / path).resolve(),
                     signer_id=row["signer_id"].strip(),
                     is_forgery=row["is_forgery"].strip().lower() in {"1", "true", "yes"},
                     dataset=(row.get("dataset") or "").strip(),
+                    split=split_name,
                 )
             )
     if not records:
@@ -519,6 +552,273 @@ def triplet_loss(
     }
 
 
+def _category_triplet_loss(
+    embeddings: Tensor,
+    distances: Tensor,
+    signer_ids: Tensor,
+    anchors: Tensor,
+    hardest_positive: Tensor,
+    negative_mask: Tensor,
+    *,
+    margin: float,
+    mining: MiningMode,
+    hard_negatives: Mapping[int, Tensor] | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Compute one category loss, optionally including cached train negatives."""
+    zero = embeddings.sum() * 0.0
+    positive_by_record = torch.zeros(
+        len(signer_ids), dtype=hardest_positive.dtype, device=embeddings.device
+    )
+    positive_by_record[anchors] = hardest_positive
+    losses: list[Tensor] = []
+    selected_negatives: list[Tensor] = []
+    active_values: list[Tensor] = []
+    mined_anchor_count = 0
+
+    for signer_value in torch.unique(signer_ids[anchors]).tolist():
+        signer_anchors = anchors[signer_ids[anchors].eq(signer_value)]
+        local_mask = negative_mask[signer_anchors]
+        candidate_distances = distances[signer_anchors]
+        mined = None if hard_negatives is None else hard_negatives.get(int(signer_value))
+        if mined is not None and mined.numel():
+            mined = mined.to(device=embeddings.device, dtype=embeddings.dtype)
+            mined_distances = torch.cdist(
+                embeddings[signer_anchors].float(), mined.float(), p=2
+            )
+            local_mask = torch.cat(
+                (
+                    local_mask,
+                    torch.ones_like(mined_distances, dtype=torch.bool),
+                ),
+                dim=1,
+            )
+            candidate_distances = torch.cat(
+                (candidate_distances, mined_distances), dim=1
+            )
+            mined_anchor_count += int(signer_anchors.numel())
+
+        available = local_mask.any(dim=1)
+        if not available.any():
+            continue
+        selected_anchors = signer_anchors[available]
+        selected_mask = local_mask[available]
+        selected_distances = candidate_distances[available]
+        selected_positive = positive_by_record[selected_anchors]
+        hardest_negative = selected_distances.masked_fill(
+            ~selected_mask, float("inf")
+        ).min(dim=1).values
+
+        if mining == "semi-hard":
+            semi_hard_mask = (
+                selected_mask
+                & (selected_distances > selected_positive[:, None])
+                & (selected_distances < (selected_positive + margin)[:, None])
+            )
+            semi_hard_distances = selected_distances.masked_fill(
+                ~semi_hard_mask, float("inf")
+            )
+            selected_negative = torch.where(
+                semi_hard_mask.any(dim=1),
+                semi_hard_distances.min(dim=1).values,
+                hardest_negative,
+            )
+        else:
+            selected_negative = hardest_negative
+
+        per_anchor_loss = F.relu(selected_positive - selected_negative + margin)
+        losses.append(per_anchor_loss)
+        selected_negatives.append(selected_negative)
+        active_values.append((per_anchor_loss > 0).float())
+
+    if not losses:
+        zero_count = torch.zeros((), dtype=torch.float32, device=embeddings.device)
+        return zero, zero.detach(), zero.detach(), zero_count, zero_count, zero_count
+
+    all_losses = torch.cat(losses)
+    all_selected_negatives = torch.cat(selected_negatives)
+    all_active = torch.cat(active_values)
+    return (
+        all_losses.mean(),
+        all_selected_negatives.mean().detach(),
+        all_active.mean().detach(),
+        torch.tensor(
+            float(all_losses.numel()),
+            dtype=torch.float32,
+            device=embeddings.device,
+        ),
+        torch.tensor(
+            float(mined_anchor_count),
+            dtype=torch.float32,
+            device=embeddings.device,
+        ),
+        all_active.sum().detach(),
+    )
+
+
+def separate_negative_triplet_loss(
+    embeddings: Tensor,
+    signer_ids: Tensor,
+    is_forgery: Tensor,
+    *,
+    margin: float = 0.3,
+    mining: MiningMode = "batch-hard",
+    skilled_weight: float = 1.0,
+    random_weight: float = 1.0,
+    hard_negative_bank: HardNegativeBank | None = None,
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Compute independently mined skilled-forgery and random-impostor losses.
+
+    Every genuine anchor uses its farthest same-signer genuine positive. The skilled
+    category contains only forgeries assigned to that signer; the random category
+    contains only genuine samples assigned to other signers. The weighted category
+    losses are added; a missing category contributes no term and reports zero available
+    anchors. The original :func:`triplet_loss` remains unchanged for baseline training.
+    """
+    if embeddings.ndim != 2 or signer_ids.ndim != 1 or is_forgery.ndim != 1:
+        raise ValueError("expected 2D embeddings and 1D signer/forgery labels")
+    if (
+        embeddings.shape[0] != signer_ids.shape[0]
+        or embeddings.shape[0] != is_forgery.shape[0]
+    ):
+        raise ValueError("embeddings and labels must have the same batch size")
+    if mining not in {"semi-hard", "batch-hard"}:
+        raise ValueError(f"unsupported mining mode: {mining}")
+    if margin <= 0:
+        raise ValueError("margin must be positive")
+    if skilled_weight < 0 or random_weight < 0:
+        raise ValueError("negative-loss weights cannot be negative")
+    if skilled_weight == 0 and random_weight == 0:
+        raise ValueError("at least one negative-loss weight must be positive")
+
+    distances = torch.cdist(embeddings.float(), embeddings.float(), p=2)
+    same_signer = signer_ids[:, None].eq(signer_ids[None, :])
+    genuine = ~is_forgery.bool()
+    not_self = ~torch.eye(len(signer_ids), dtype=torch.bool, device=signer_ids.device)
+    positives = same_signer & genuine[None, :] & not_self
+    skilled_negatives = same_signer & is_forgery.bool()[None, :]
+    random_negatives = ~same_signer & genuine[None, :]
+    anchors = torch.where(genuine)[0]
+    if anchors.numel() == 0:
+        raise ValueError("batch must contain at least one genuine anchor")
+
+    positive_mask = positives[anchors]
+    if torch.any(positive_mask.sum(dim=1) == 0):
+        raise ValueError("each genuine anchor needs another genuine sample from its signer")
+    anchor_signers = {int(value) for value in torch.unique(signer_ids[anchors]).tolist()}
+    has_skilled_bank = hard_negative_bank is not None and any(
+        signer in hard_negative_bank.skilled_by_signer
+        and hard_negative_bank.skilled_by_signer[signer].numel() > 0
+        for signer in anchor_signers
+    )
+    has_random_bank = hard_negative_bank is not None and any(
+        signer in hard_negative_bank.random_by_signer
+        and hard_negative_bank.random_by_signer[signer].numel() > 0
+        for signer in anchor_signers
+    )
+    if (
+        not torch.any(skilled_negatives[anchors])
+        and not torch.any(random_negatives[anchors])
+        and not has_skilled_bank
+        and not has_random_bank
+    ):
+        raise ValueError("each genuine anchor batch needs skilled or random negatives")
+
+    anchor_distances = distances[anchors]
+    positive_distances = anchor_distances.masked_fill(
+        ~positive_mask, float("-inf")
+    )
+    hardest_positive = positive_distances.max(dim=1).values
+    (
+        skilled_loss,
+        mean_skilled_negative,
+        skilled_active_fraction,
+        skilled_anchor_count,
+        mined_skilled_anchor_count,
+        active_skilled_triplets,
+    ) = _category_triplet_loss(
+        embeddings,
+        distances,
+        signer_ids,
+        anchors,
+        hardest_positive,
+        skilled_negatives,
+        margin=margin,
+        mining=mining,
+        hard_negatives=(
+            hard_negative_bank.skilled_by_signer
+            if hard_negative_bank is not None
+            else None
+        ),
+    )
+    (
+        random_loss,
+        mean_random_negative,
+        random_active_fraction,
+        random_anchor_count,
+        mined_random_anchor_count,
+        active_random_triplets,
+    ) = _category_triplet_loss(
+        embeddings,
+        distances,
+        signer_ids,
+        anchors,
+        hardest_positive,
+        random_negatives,
+        margin=margin,
+        mining=mining,
+        hard_negatives=(
+            hard_negative_bank.random_by_signer
+            if hard_negative_bank is not None
+            else None
+        ),
+    )
+
+    weighted_losses: list[Tensor] = []
+    if skilled_weight and skilled_anchor_count.item() > 0:
+        weighted_losses.append(skilled_loss * skilled_weight)
+    if random_weight and random_anchor_count.item() > 0:
+        weighted_losses.append(random_loss * random_weight)
+    total_loss = (
+        torch.stack(weighted_losses).sum()
+        if weighted_losses
+        else embeddings.sum() * 0.0
+    )
+
+    category_means = [
+        value
+        for value, count in (
+            (mean_skilled_negative, skilled_anchor_count),
+            (mean_random_negative, random_anchor_count),
+        )
+        if count.item() > 0
+    ]
+    category_active = [
+        value
+        for value, count in (
+            (skilled_active_fraction, skilled_anchor_count),
+            (random_active_fraction, random_anchor_count),
+        )
+        if count.item() > 0
+    ]
+    return total_loss, {
+        "mean_positive": hardest_positive.mean().detach(),
+        "mean_negative": torch.stack(category_means).mean().detach(),
+        "active_fraction": torch.stack(category_active).mean().detach(),
+        "loss_skilled": skilled_loss.detach(),
+        "loss_random": random_loss.detach(),
+        "mean_negative_skilled": mean_skilled_negative,
+        "mean_negative_random": mean_random_negative,
+        "active_fraction_skilled": skilled_active_fraction,
+        "active_fraction_random": random_active_fraction,
+        "anchors_with_skilled": skilled_anchor_count.detach(),
+        "anchors_with_random": random_anchor_count.detach(),
+        "active_skilled_triplets": active_skilled_triplets,
+        "active_random_triplets": active_random_triplets,
+        "anchors_with_mined_skilled": mined_skilled_anchor_count.detach(),
+        "anchors_with_mined_random": mined_random_anchor_count.detach(),
+    }
+
+
 @torch.no_grad()
 def embed_records(
     model: nn.Module,
@@ -557,3 +857,100 @@ def embed_records(
     model.eval()
     chunks = [model(images.to(device)).cpu().numpy() for images, _, _ in loader]
     return np.concatenate(chunks)
+
+
+def build_hard_negative_bank(
+    records: Sequence[SignatureRecord],
+    embeddings: np.ndarray,
+    signer_to_index: Mapping[str, int],
+    *,
+    top_k: int = 5,
+) -> HardNegativeBank:
+    """Mine similar negatives from explicitly train-split records only.
+
+    For each target signer, skilled candidates are that signer's forgeries closest
+    to its genuine centroid. Random candidates are genuine images from other
+    signers closest to that centroid. The bank contains detached embeddings; current
+    batch anchors still receive gradients when they are compared with these cached
+    candidates.
+    """
+    if top_k < 1:
+        raise ValueError("top_k must be positive")
+    if not records:
+        raise ValueError("hard-negative mining requires training records")
+    non_train = [record for record in records if record.split.lower() != "train"]
+    if non_train:
+        raise ValueError(
+            "hard-negative mining accepts training records only; "
+            f"found split={non_train[0].split!r} for {non_train[0].image_path}"
+        )
+
+    vectors = np.asarray(embeddings, dtype=np.float32)
+    if vectors.ndim != 2 or vectors.shape[0] != len(records) or vectors.shape[1] == 0:
+        raise ValueError("embeddings must have shape (number of training records, dimension)")
+    if not np.isfinite(vectors).all():
+        raise ValueError("training embeddings must all be finite")
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    if np.any(norms <= 1e-12):
+        raise ValueError("training embeddings must have non-zero norms")
+    unit_vectors = vectors / norms
+
+    missing_signers = sorted(
+        {record.signer_id for record in records}.difference(signer_to_index)
+    )
+    if missing_signers:
+        raise ValueError(f"signer_to_index is missing training signers: {missing_signers[:5]}")
+
+    signer_indices = np.asarray(
+        [signer_to_index[record.signer_id] for record in records],
+        dtype=np.int64,
+    )
+    genuine = np.asarray([not record.is_forgery for record in records], dtype=bool)
+    forgery = ~genuine
+    signer_names = sorted({record.signer_id for record in records})
+    signer_values = [signer_to_index[signer] for signer in signer_names]
+    centroids: list[np.ndarray] = []
+    for signer, signer_value in zip(signer_names, signer_values):
+        member_mask = (signer_indices == signer_value) & genuine
+        if not member_mask.any():
+            raise ValueError(f"training signer {signer} has no genuine embeddings")
+        centroid = unit_vectors[member_mask].mean(axis=0)
+        centroid_norm = float(np.linalg.norm(centroid))
+        if centroid_norm <= 1e-12:
+            raise ValueError(f"training signer {signer} has a zero genuine centroid")
+        centroids.append(centroid / centroid_norm)
+    centroid_matrix = np.stack(centroids)
+
+    genuine_positions = np.flatnonzero(genuine)
+    random_scores = centroid_matrix @ unit_vectors[genuine_positions].T
+    random_signers = signer_indices[genuine_positions]
+    random_by_signer: dict[int, Tensor] = {}
+    for row_index, signer_value in enumerate(signer_values):
+        scores = random_scores[row_index].copy()
+        scores[random_signers == signer_value] = -np.inf
+        eligible = np.flatnonzero(np.isfinite(scores))
+        if eligible.size:
+            count = min(top_k, int(eligible.size))
+            local = eligible[np.argpartition(scores[eligible], -count)[-count:]]
+            local = local[np.argsort(scores[local])[::-1]]
+            positions = genuine_positions[local]
+            random_by_signer[signer_value] = torch.from_numpy(
+                unit_vectors[positions].copy()
+            )
+
+    skilled_by_signer: dict[int, Tensor] = {}
+    for row_index, signer_value in enumerate(signer_values):
+        positions = np.flatnonzero((signer_indices == signer_value) & forgery)
+        if positions.size:
+            scores = unit_vectors[positions] @ centroid_matrix[row_index]
+            count = min(top_k, int(positions.size))
+            chosen = np.argpartition(scores, -count)[-count:]
+            chosen = chosen[np.argsort(scores[chosen])[::-1]]
+            skilled_by_signer[signer_value] = torch.from_numpy(
+                unit_vectors[positions[chosen]].copy()
+            )
+
+    return HardNegativeBank(
+        skilled_by_signer=skilled_by_signer,
+        random_by_signer=random_by_signer,
+    )

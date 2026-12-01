@@ -17,11 +17,14 @@ from preprocessing.signature_preprocessing import (
 )
 from training.augment import SignatureAugment
 from training.stage3_metric_learning import (
+    HardNegativeBank,
     PKBatchSampler,
     SiameseSignatureModel,
     SignatureDataset,
     SignatureRecord,
+    build_hard_negative_bank,
     load_manifest,
+    separate_negative_triplet_loss,
     triplet_loss,
     validate_checkpoint_image_size,
 )
@@ -64,6 +67,37 @@ class CheckpointImageSizeTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_records_keep_explicit_train_and_validation_split_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.csv"
+            with manifest.open("w", newline="", encoding="utf-8") as file:
+                writer = csv.DictWriter(
+                    file,
+                    fieldnames=["image_path", "signer_id", "is_forgery", "split"],
+                )
+                writer.writeheader()
+                writer.writerows(
+                    [
+                        {
+                            "image_path": "train.png",
+                            "signer_id": "signer_a",
+                            "is_forgery": "false",
+                            "split": "train",
+                        },
+                        {
+                            "image_path": "val.png",
+                            "signer_id": "signer_b",
+                            "is_forgery": "false",
+                            "split": "val",
+                        },
+                    ]
+                )
+
+            train, validation = load_manifest(manifest)
+
+        self.assertEqual(train[0].split, "train")
+        self.assertEqual(validation[0].split, "val")
+
     def test_rejects_signer_overlap_with_test_split(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "manifest.csv"
@@ -291,6 +325,200 @@ class TripletLossTests(unittest.TestCase):
             triplet_loss(
                 self.embeddings, self.signer_ids, self.is_forgery, mining="random"  # type: ignore[arg-type]
             )
+
+
+class SeparateNegativeLossTests(unittest.TestCase):
+    def test_loss_is_random_plus_weighted_skilled_and_reports_active_triplets(self) -> None:
+        embeddings = torch.tensor(
+            [[0.0], [0.2], [0.8], [1.0], [0.1], [0.9]],
+            requires_grad=True,
+        )
+        loss, metrics = separate_negative_triplet_loss(
+            embeddings,
+            torch.tensor([0, 0, 1, 1, 0, 1]),
+            torch.tensor([False, False, False, False, True, True]),
+            skilled_weight=0.5,
+            random_weight=1.0,
+        )
+
+        expected = metrics["loss_random"] + 0.5 * metrics["loss_skilled"]
+        self.assertAlmostEqual(loss.item(), expected.item(), places=6)
+        self.assertGreater(metrics["anchors_with_skilled"].item(), 0)
+        self.assertGreater(metrics["active_skilled_triplets"].item(), 0)
+        self.assertLessEqual(
+            metrics["active_skilled_triplets"].item(),
+            metrics["anchors_with_skilled"].item(),
+        )
+
+    def test_missing_skilled_negatives_keeps_random_loss_trainable(self) -> None:
+        embeddings = torch.tensor(
+            [[0.0, 0.0], [1.0, 0.0], [0.2, 0.0], [1.2, 0.0]],
+            requires_grad=True,
+        )
+        loss, metrics = separate_negative_triplet_loss(
+            embeddings,
+            torch.tensor([0, 0, 1, 1]),
+            torch.tensor([False, False, False, False]),
+        )
+
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertEqual(metrics["anchors_with_skilled"].item(), 0)
+        self.assertGreater(metrics["anchors_with_random"].item(), 0)
+        self.assertAlmostEqual(loss.item(), metrics["loss_random"].item(), places=6)
+        loss.backward()
+        self.assertIsNotNone(embeddings.grad)
+
+    def test_missing_random_negatives_keeps_skilled_loss_trainable(self) -> None:
+        embeddings = torch.tensor([[0.0], [1.0], [0.2]], requires_grad=True)
+        loss, metrics = separate_negative_triplet_loss(
+            embeddings,
+            torch.tensor([0, 0, 0]),
+            torch.tensor([False, False, True]),
+        )
+
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertGreater(metrics["anchors_with_skilled"].item(), 0)
+        self.assertEqual(metrics["anchors_with_random"].item(), 0)
+        self.assertAlmostEqual(loss.item(), metrics["loss_skilled"].item(), places=6)
+        loss.backward()
+        self.assertIsNotNone(embeddings.grad)
+
+    def test_weight_zero_excludes_category_from_combined_loss(self) -> None:
+        embeddings = torch.tensor(
+            [[0.0], [0.4], [0.1], [1.0], [1.4], [1.2], [0.05], [0.95]]
+        )
+        signer_ids = torch.tensor([0, 0, 1, 1, 1, 0, 0, 1])
+        is_forgery = torch.tensor(
+            [False, False, False, False, False, False, True, True]
+        )
+        loss, metrics = separate_negative_triplet_loss(
+            embeddings,
+            signer_ids,
+            is_forgery,
+            skilled_weight=0.0,
+            random_weight=2.0,
+        )
+
+        self.assertGreater(metrics["anchors_with_skilled"].item(), 0)
+        self.assertAlmostEqual(
+            loss.item(), 2.0 * metrics["loss_random"].item(), places=6
+        )
+
+    def test_rejects_batch_without_any_negative_category(self) -> None:
+        with self.assertRaisesRegex(ValueError, "needs skilled or random negatives"):
+            separate_negative_triplet_loss(
+                torch.tensor([[0.0], [1.0]]),
+                torch.tensor([0, 0]),
+                torch.tensor([False, False]),
+            )
+
+    def test_rejects_invalid_weights(self) -> None:
+        with self.assertRaisesRegex(ValueError, "weights cannot be negative"):
+            separate_negative_triplet_loss(
+                torch.tensor([[0.0], [1.0], [0.2]]),
+                torch.tensor([0, 0, 1]),
+                torch.tensor([False, False, False]),
+                skilled_weight=-0.1,
+            )
+        with self.assertRaisesRegex(ValueError, "at least one negative-loss weight"):
+            separate_negative_triplet_loss(
+                torch.tensor([[0.0], [1.0], [0.2]]),
+                torch.tensor([0, 0, 1]),
+                torch.tensor([False, False, False]),
+                skilled_weight=0.0,
+                random_weight=0.0,
+            )
+
+
+class HardNegativeBankTests(unittest.TestCase):
+    @staticmethod
+    def _training_records() -> list[SignatureRecord]:
+        return [
+            SignatureRecord(Path("a_g1.png"), "a", False, split="train"),
+            SignatureRecord(Path("a_g2.png"), "a", False, split="train"),
+            SignatureRecord(Path("a_f.png"), "a", True, split="train"),
+            SignatureRecord(Path("b_g1.png"), "b", False, split="train"),
+            SignatureRecord(Path("b_g2.png"), "b", False, split="train"),
+            SignatureRecord(Path("b_f.png"), "b", True, split="train"),
+        ]
+
+    def test_builds_category_correct_candidates_from_train_only(self) -> None:
+        embeddings = np.asarray(
+            [
+                [1.0, 0.0],
+                [0.99, 0.1],
+                [0.95, 0.3],
+                [0.98, 0.2],
+                [0.97, 0.24],
+                [-1.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        bank = build_hard_negative_bank(
+            self._training_records(),
+            embeddings,
+            {"a": 0, "b": 1},
+            top_k=2,
+        )
+
+        self.assertEqual(bank.skilled_candidate_count, 2)
+        self.assertEqual(bank.random_candidate_count, 4)
+        expected_skilled = torch.tensor([0.95, 0.3])
+        expected_skilled = expected_skilled / expected_skilled.norm()
+        self.assertTrue(torch.allclose(bank.skilled_by_signer[0][0], expected_skilled))
+        random_a = bank.random_by_signer[0]
+        self.assertTrue(
+            all(
+                not torch.allclose(candidate, torch.tensor([1.0, 0.0]))
+                and not torch.allclose(candidate, torch.tensor([0.99, 0.1]) / torch.tensor([0.99, 0.1]).norm())
+                for candidate in random_a
+            )
+        )
+
+    def test_rejects_non_training_records(self) -> None:
+        records = self._training_records()
+        records[0] = SignatureRecord(Path("test.png"), "a", False, split="test")
+        with self.assertRaisesRegex(ValueError, "training records only"):
+            build_hard_negative_bank(
+                records,
+                np.ones((len(records), 2), dtype=np.float32),
+                {"a": 0, "b": 1},
+            )
+
+    def test_cached_random_negatives_cover_a_missing_batch_category(self) -> None:
+        embeddings = np.asarray(
+            [
+                [1.0, 0.0],
+                [0.99, 0.1],
+                [0.95, 0.3],
+                [0.98, 0.2],
+                [0.97, 0.24],
+                [-1.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        bank = build_hard_negative_bank(
+            self._training_records(), embeddings, {"a": 0, "b": 1}, top_k=1
+        )
+        random_only_bank = HardNegativeBank(
+            skilled_by_signer={},
+            random_by_signer=bank.random_by_signer,
+        )
+        anchors = torch.tensor([[1.0, 0.0], [0.99, 0.1]], requires_grad=True)
+        loss, metrics = separate_negative_triplet_loss(
+            anchors,
+            torch.tensor([0, 0]),
+            torch.tensor([False, False]),
+            hard_negative_bank=random_only_bank,
+        )
+
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertEqual(metrics["anchors_with_random"].item(), 2)
+        self.assertEqual(metrics["anchors_with_mined_random"].item(), 2)
+        self.assertEqual(metrics["anchors_with_skilled"].item(), 0)
+        loss.backward()
+        self.assertIsNotNone(anchors.grad)
+        self.assertTrue(torch.isfinite(anchors.grad).all())
 
 
 class SiameseModelTests(unittest.TestCase):
