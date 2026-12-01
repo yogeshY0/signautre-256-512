@@ -117,7 +117,14 @@ class HardNegativeRefreshTests(unittest.TestCase):
         return [
             SignatureRecord(Path("a_g1.png"), "a", False, split="train"),
             SignatureRecord(Path("a_g2.png"), "a", False, split="train"),
-            SignatureRecord(Path("a_f.png"), "a", True, split="train"),
+            SignatureRecord(
+                Path("a_f.png"),
+                "a",
+                True,
+                split="train",
+                target_signer_id="a",
+                target_mapping_status="verified",
+            ),
             SignatureRecord(Path("b_g1.png"), "b", False, split="train"),
             SignatureRecord(Path("b_g2.png"), "b", False, split="train"),
         ]
@@ -215,7 +222,7 @@ class HardNegativeRefreshTests(unittest.TestCase):
             loader,
             torch.device("cpu"),
             mining="batch-hard",
-            margin=0.3,
+            margin=3.0,
             negative_loss_mode="separate",
             hard_negative_bank=bank,
             optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
@@ -225,6 +232,181 @@ class HardNegativeRefreshTests(unittest.TestCase):
         self.assertEqual(metrics["anchors_with_random"], 8)
         self.assertEqual(metrics["anchors_with_mined_random"], 8)
         self.assertEqual(metrics["anchors_with_skilled"], 0)
+        self.assertGreater(metrics["effective_updates"], 0)
+        self.assertEqual(metrics["hard_negative_bank_used"], 1.0)
+
+
+class ValidationLossTests(unittest.TestCase):
+    @staticmethod
+    def _records() -> list[SignatureRecord]:
+        records = [
+            SignatureRecord(Path(f"{signer}/{index}.png"), signer, False, split="val")
+            for signer in ("a", "b")
+            for index in range(2)
+        ]
+        records.extend(
+            SignatureRecord(
+                Path(f"{signer}/forgery.png"),
+                signer,
+                True,
+                split="val",
+                target_signer_id=signer,
+                target_mapping_status="verified",
+            )
+            for signer in ("a", "b")
+        )
+        records.extend(
+            [
+                SignatureRecord(Path("c/one.png"), "c", False, split="val"),
+                SignatureRecord(
+                    Path("c/forgery.png"),
+                    "c",
+                    True,
+                    split="val",
+                    target_signer_id="c",
+                    target_mapping_status="verified",
+                ),
+            ]
+        )
+        return records
+
+    def test_selects_all_eligible_validation_rows_once_and_deterministically(self) -> None:
+        records = train_siamese._validation_loss_records(self._records())
+        self.assertEqual(len(records), 6)
+        self.assertEqual({record.signer_id for record in records}, {"a", "b"})
+
+        class RecordingModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen: list[torch.Tensor] = []
+
+            def forward(self, images: torch.Tensor) -> torch.Tensor:
+                self.seen.append(images.detach().clone())
+                return torch.nn.functional.normalize(images, dim=1)
+
+        images = torch.tensor(
+            [
+                [1.0, 0.0],
+                [0.99, 0.1],
+                [0.0, 1.0],
+                [0.1, 0.99],
+                [0.95, 0.3],
+                [0.3, 0.95],
+            ]
+        )
+        dataset = TensorDataset(
+            images,
+            torch.tensor([0, 0, 1, 1, 0, 1]),
+            torch.tensor([False, False, False, False, True, True]),
+        )
+        first_model = RecordingModel()
+        first = train_siamese._run_epoch(
+            first_model,
+            DataLoader(dataset, batch_size=2, shuffle=False),
+            torch.device("cpu"),
+            mining="batch-hard",
+            margin=0.3,
+        )
+        second = train_siamese._run_epoch(
+            RecordingModel(),
+            DataLoader(dataset, batch_size=2, shuffle=False),
+            torch.device("cpu"),
+            mining="batch-hard",
+            margin=0.3,
+        )
+
+        self.assertEqual(first["records_seen"], 6.0)
+        self.assertEqual(first["batches"], 3.0)
+        self.assertTrue(torch.equal(torch.cat(first_model.seen), images))
+        self.assertEqual(first["loss"], second["loss"])
+
+    def test_rejects_train_and_test_records_in_validation_loss(self) -> None:
+        for split in ("train", "test"):
+            records = self._records()
+            records[0] = SignatureRecord(
+                Path(f"{split}.png"), "a", False, split=split
+            )
+            with self.subTest(split=split):
+                with self.assertRaisesRegex(ValueError, "validation records only"):
+                    train_siamese._validation_loss_records(records)
+
+    def test_validation_eer_still_receives_every_validation_record(self) -> None:
+        records = self._records()
+        self.assertEqual(len(train_siamese._validation_loss_records(records)), 6)
+        embeddings = np.ones((len(records), 2), dtype=np.float32)
+        with mock.patch.object(
+            train_siamese, "embed_records", return_value=embeddings
+        ), mock.patch.object(
+            train_siamese, "skilled_eer", return_value=0.25
+        ) as metric:
+            result = train_siamese._validation_skilled_eer(
+                None,
+                records,
+                REFERENCES,
+                "cpu",
+                already_preprocessed=True,
+                image_height=256,
+                image_width=512,
+                batch_size=8,
+            )
+
+        self.assertEqual(result, 0.25)
+        self.assertEqual(metric.call_args.args[0], records)
+
+    def test_epoch_fails_clearly_when_all_triplets_are_inactive(self) -> None:
+        class IdentityModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+            def forward(self, images: torch.Tensor) -> torch.Tensor:
+                return torch.nn.functional.normalize(images * self.scale, dim=1)
+
+        model = IdentityModel()
+        loader = DataLoader(
+            TensorDataset(
+                torch.tensor(
+                    [
+                        [1.0, 0.0],
+                        [0.999, 0.01],
+                        [-1.0, 0.0],
+                        [-0.999, 0.01],
+                    ]
+                ),
+                torch.tensor([0, 0, 1, 1]),
+                torch.tensor([False] * 4),
+            ),
+            batch_size=4,
+        )
+        with self.assertRaisesRegex(RuntimeError, "no effective updates"):
+            train_siamese._run_epoch(
+                model,
+                loader,
+                torch.device("cpu"),
+                mining="batch-hard",
+                margin=0.1,
+                optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
+            )
+
+        zero_loss, _ = train_siamese.triplet_loss(
+            model(
+                torch.tensor(
+                    [
+                        [1.0, 0.0],
+                        [0.999, 0.01],
+                        [-1.0, 0.0],
+                        [-0.999, 0.01],
+                    ]
+                )
+            ),
+            torch.tensor([0, 0, 1, 1]),
+            torch.tensor([False] * 4),
+            margin=0.1,
+        )
+        self.assertEqual(zero_loss.item(), 0.0)
+        self.assertTrue(zero_loss.requires_grad)
+        zero_loss.backward()
+        self.assertIsNotNone(model.scale.grad)
 
 
 def _records() -> list[SignatureRecord]:

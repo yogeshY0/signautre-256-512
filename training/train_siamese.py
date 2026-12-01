@@ -58,6 +58,8 @@ def _run_epoch(
     training = optimizer is not None
     if negative_loss_mode == "baseline" and hard_negative_bank is not None:
         raise ValueError("hard-negative mining requires separate negative-loss mode")
+    if not training and hard_negative_bank is not None:
+        raise ValueError("validation loss cannot use a training hard-negative bank")
     model.train(training)
     totals: dict[str, float] = {}
     category_totals: dict[str, float] = {}
@@ -80,6 +82,47 @@ def _run_epoch(
         "active_fraction_random": "anchors_with_random",
     }
     batch_count = 0
+    records_seen = 0
+    zero_loss_batches = 0
+    zero_effective_loss_batches = 0
+    batches_without_useful_gradient = 0
+    effective_updates = 0
+    validation_embeddings: list[torch.Tensor] = []
+    validation_signer_ids: list[torch.Tensor] = []
+    validation_is_forgery: list[torch.Tensor] = []
+    trainable_parameters = (
+        [parameter for parameter in model.parameters() if parameter.requires_grad]
+        if training
+        else []
+    )
+    if training and not trainable_parameters:
+        raise ValueError("training requires at least one trainable model parameter")
+
+    def calculate_loss(
+        embeddings: torch.Tensor,
+        signer_ids: torch.Tensor,
+        is_forgery: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if negative_loss_mode == "baseline":
+            return triplet_loss(
+                embeddings,
+                signer_ids,
+                is_forgery,
+                margin=margin,
+                mining=mining,
+            )
+        if negative_loss_mode == "separate":
+            return separate_negative_triplet_loss(
+                embeddings,
+                signer_ids,
+                is_forgery,
+                margin=margin,
+                mining=mining,
+                skilled_weight=skilled_loss_weight,
+                random_weight=random_loss_weight,
+                hard_negative_bank=hard_negative_bank,
+            )
+        raise ValueError(f"unsupported negative loss mode: {negative_loss_mode}")
 
     for images, signer_ids, is_forgery in loader:
         images = images.to(device)
@@ -90,34 +133,40 @@ def _run_epoch(
 
         with torch.set_grad_enabled(training):
             embeddings = model(images)
-            if negative_loss_mode == "baseline":
-                loss, metrics = triplet_loss(
-                    embeddings,
-                    signer_ids,
-                    is_forgery,
-                    margin=margin,
-                    mining=mining,
-                )
-            elif negative_loss_mode == "separate":
-                loss, metrics = separate_negative_triplet_loss(
-                    embeddings,
-                    signer_ids,
-                    is_forgery,
-                    margin=margin,
-                    mining=mining,
-                    skilled_weight=skilled_loss_weight,
-                    random_weight=random_loss_weight,
-                    hard_negative_bank=hard_negative_bank,
-                )
-            else:
-                raise ValueError(f"unsupported negative loss mode: {negative_loss_mode}")
-            if training:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(
-                    (parameter for parameter in model.parameters() if parameter.requires_grad),
-                    max_norm=5.0,
-                )
-                optimizer.step()
+        if not torch.isfinite(embeddings).all():
+            raise FloatingPointError("model produced non-finite embeddings")
+        batch_count += 1
+        records_seen += int(images.shape[0])
+
+        if not training:
+            validation_embeddings.append(embeddings.detach())
+            validation_signer_ids.append(signer_ids.detach())
+            validation_is_forgery.append(is_forgery.detach())
+            continue
+
+        loss, metrics = calculate_loss(embeddings, signer_ids, is_forgery)
+        if not torch.isfinite(loss).item():
+            raise FloatingPointError("training produced a non-finite loss")
+        if not loss.requires_grad:
+            raise RuntimeError("training loss is disconnected from the model graph")
+
+        if loss.detach().item() == 0.0:
+            zero_loss_batches += 1
+        loss.backward()
+        if not any(parameter.grad is not None for parameter in trainable_parameters):
+            raise RuntimeError("training loss produced no gradients for trainable parameters")
+        gradient_norm = torch.nn.utils.clip_grad_norm_(
+            trainable_parameters,
+            max_norm=5.0,
+        )
+        if not torch.isfinite(gradient_norm).item():
+            raise FloatingPointError("training produced non-finite gradients")
+        if gradient_norm.item() > 0.0:
+            optimizer.step()
+            effective_updates += 1
+        else:
+            zero_effective_loss_batches += 1
+            batches_without_useful_gradient += 1
 
         totals["loss"] = totals.get("loss", 0.0) + loss.detach().item()
         for name, value in metrics.items():
@@ -135,10 +184,30 @@ def _run_epoch(
                     )
             else:
                 totals[name] = totals.get(name, 0.0) + metric_value
-        batch_count += 1
 
     if batch_count == 0:
         raise RuntimeError("data loader produced no batches")
+    if not training:
+        embeddings = torch.cat(validation_embeddings)
+        signer_ids = torch.cat(validation_signer_ids)
+        is_forgery = torch.cat(validation_is_forgery)
+        loss, metrics = calculate_loss(embeddings, signer_ids, is_forgery)
+        if not torch.isfinite(loss).item():
+            raise FloatingPointError("validation produced a non-finite loss")
+        return {
+            "loss": float(loss.item()),
+            "records_seen": float(records_seen),
+            "batches": float(batch_count),
+            **{name: float(value.item()) for name, value in metrics.items()},
+        }
+
+    if effective_updates == 0:
+        raise RuntimeError(
+            "training epoch had no effective updates: "
+            f"{batch_count} batches, {zero_effective_loss_batches} zero-effective-loss "
+            f"batches, {batches_without_useful_gradient} without useful gradients"
+        )
+
     result = {
         name: value if name in count_metrics else value / batch_count
         for name, value in totals.items()
@@ -147,6 +216,19 @@ def _run_epoch(
         name: category_totals.get(name, 0.0) / category_anchor_totals.get(name, 1.0)
         for name in observed_category_metrics
     })
+    result["batches"] = float(batch_count)
+    result["records_seen"] = float(records_seen)
+    result["zero_loss_batches"] = float(zero_loss_batches)
+    result["zero_effective_loss_batches"] = float(zero_effective_loss_batches)
+    result["batches_without_useful_gradient"] = float(
+        batches_without_useful_gradient
+    )
+    result["effective_updates"] = float(effective_updates)
+    result["hard_negative_bank_used"] = float(
+        totals.get("anchors_with_mined_skilled", 0.0)
+        + totals.get("anchors_with_mined_random", 0.0)
+        > 0
+    )
     return result
 
 
@@ -376,6 +458,50 @@ def _filter_train_datasets(
     return kept
 
 
+def _validation_loss_records(
+    records: Sequence[SignatureRecord],
+) -> list[SignatureRecord]:
+    """Keep all validation rows whose writer can form genuine positive pairs."""
+    if not records:
+        raise ValueError("validation loss requires validation records")
+    invalid_splits = {
+        record.split.lower()
+        for record in records
+        if record.split.lower() not in {"val", "validation"}
+    }
+    if invalid_splits:
+        raise ValueError(
+            "validation loss accepts validation records only; "
+            f"found splits {sorted(invalid_splits)}"
+        )
+
+    genuine_counts: dict[str, int] = {}
+    for record in records:
+        if not record.is_forgery:
+            if not record.signer_id:
+                raise ValueError("validation genuine records require signer_id")
+            genuine_counts[record.signer_id] = (
+                genuine_counts.get(record.signer_id, 0) + 1
+            )
+        elif (
+            record.target_mapping_status.strip().lower() != "verified"
+            or not record.target_signer_id.strip()
+            or record.signer_id != record.target_signer_id.strip()
+        ):
+            raise ValueError(
+                "validation forgeries require a verified mapping and matching target ID"
+            )
+
+    eligible_writers = {
+        signer_id for signer_id, count in genuine_counts.items() if count >= 2
+    }
+    if len(eligible_writers) < 2:
+        raise ValueError(
+            "validation triplet loss requires two writers with at least two genuine records"
+        )
+    return [record for record in records if record.signer_id in eligible_writers]
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -582,6 +708,14 @@ def main() -> None:
             f"{len({record.signer_id for record in train_records})} signers "
             f"(validation unchanged: {len(validation_records):,} rows)"
         )
+    validation_loss_records = _validation_loss_records(validation_records)
+    if len(validation_loss_records) != len(validation_records):
+        print(
+            "validation loss excludes "
+            f"{len(validation_records) - len(validation_loss_records)} row(s) whose writer "
+            "has fewer than two genuine validation samples; FRR/EER selection still "
+            "uses every validation record"
+        )
     all_signers = sorted(
         {record.signer_id for record in train_records + validation_records}
     )
@@ -604,7 +738,7 @@ def main() -> None:
         augment=train_augment,
     )
     validation_dataset = SignatureDataset(
-        validation_records,
+        validation_loss_records,
         signer_to_index,
         already_preprocessed=args.already_preprocessed,
         ink=args.ink,
@@ -620,8 +754,27 @@ def main() -> None:
         forgeries_per_signer=args.forgeries_per_signer,
         balance_datasets=args.balance_datasets,
         seed=args.seed,
+        expected_split="train",
     )
-    max_batch_images = args.signers_per_batch * (
+    train_sampling = train_sampler.eligibility_summary
+    print(
+        "train PK sampler: "
+        f"requested P={train_sampling['requested_P']}, actual P={train_sampling['actual_P']}, "
+        f"K={train_sampling['K']}, F={train_sampling['F']}; "
+        f"{train_sampling['actual_P']} writers participate per batch from a pool of "
+        f"{train_sampling['eligible_writers']} K-eligible writers "
+        f"({train_sampling['insufficient_genuine_writers']} excluded for insufficient K); "
+        f"eligible writers with full/partial/no F candidates="
+        f"{train_sampling['writers_with_full_F']}/"
+        f"{train_sampling['writers_with_partial_F']}/"
+        f"{train_sampling['writers_with_no_skilled_candidates']}"
+    )
+    if train_sampler.excluded_forgery_counts:
+        print(
+            "train PK sampler excluded forged records: "
+            f"{dict(sorted(train_sampler.excluded_forgery_counts.items()))}"
+        )
+    max_batch_images = train_sampler.signers_per_batch * (
         args.genuine_per_signer + args.forgeries_per_signer
     )
     image_batch_mib = (
@@ -638,30 +791,11 @@ def main() -> None:
         f"image tensor estimate {image_batch_mib:.1f} MiB "
         "(excludes model activations, gradients, and optimizer state)"
     )
-    validation_eligible_signers = {
-        record.signer_id
-        for record in validation_records
-        if not record.is_forgery
-    }
-    genuine_counts = {
-        signer: sum(
-            record.signer_id == signer and not record.is_forgery
-            for record in validation_records
-        )
-        for signer in validation_eligible_signers
-    }
-    eligible_validation_signers = sum(count >= 2 for count in genuine_counts.values())
-    if eligible_validation_signers < 2:
-        raise ValueError(
-            "validation needs at least two signers with two genuine images each"
-        )
-    validation_batch_signers = min(args.signers_per_batch, eligible_validation_signers)
-    validation_sampler = PKBatchSampler(
-        validation_records,
-        signers_per_batch=validation_batch_signers,
-        genuine_per_signer=2,
-        forgeries_per_signer=args.forgeries_per_signer,
-        seed=args.seed,
+    print(
+        "validation loss: deterministic sequential pass over "
+        f"{len(validation_loss_records):,} eligible records from "
+        f"{len({record.signer_id for record in validation_loss_records if not record.is_forgery})} "
+        "writers; metric selection uses all validation records"
     )
 
     # persistent_workers stays off so every epoch re-forks the workers and picks up the
@@ -675,7 +809,8 @@ def main() -> None:
     )
     validation_loader = DataLoader(
         validation_dataset,
-        batch_sampler=validation_sampler,
+        batch_size=args.eval_batch_size,
+        shuffle=False,
         num_workers=args.workers,
         pin_memory=torch.cuda.is_available(),
         persistent_workers=False,

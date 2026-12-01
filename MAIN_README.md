@@ -70,43 +70,63 @@ Warm-up uses semi-hard negative mining; fine-tuning uses batch-hard mining.
 The training output reports loss, mean selected positive and negative
 distances, and the fraction of active triplets.
 
+The default `--negative-loss-mode baseline` preserves the original triplet loss,
+where skilled and random negatives share one pool. The opt-in `separate` mode
+mines skilled-forgery negatives (same target signer) and random-impostor
+negatives (genuine samples from other signers) independently, then combines
+their losses using `--skilled-loss-weight` and `--random-loss-weight`. If a
+batch has no examples for one category, that category is omitted for that
+batch and its available-anchor diagnostic is zero; it is not substituted with
+the other category.
+
+Hard-negative mining is an additional opt-in for `separate` mode. It periodically
+embeds only records explicitly marked `train`, then caches the closest same-target
+forgeries and closest different-signer genuine signatures for each signer. These
+cached candidates are compared against current genuine batch anchors; validation
+and test images are never used to build or refresh the bank. The training log
+reports available and mined anchor counts by category, and checkpoints record the
+mining settings and the bank refresh epoch/candidate counts.
+
 ### Two training phases
 
 Defaults follow the architecture plan:
 
 1. Warm-up: freeze ConvNeXt, train the projection head for 5 epochs with
    semi-hard mining and learning rate `1e-3`.
-2. Fine-tune: unfreeze the last two ConvNeXt stages for 20 epochs with
+2. Fine-tune: unfreeze the last two ConvNeXt stages for 40 epochs with
    batch-hard mining and learning rate `1e-4`.
 
 The default batch uses 12 signers, 4 genuine signatures per signer, and up to
 2 skilled forgeries per signer. Adjust epochs, batch composition, and device
 for the dataset and available hardware. The best checkpoint is selected by
-signer-disjoint validation loss, computed with batch-hard mining in both
-phases so the values are comparable.
+signer-disjoint validation skilled-forgery EER by default; `--select-by loss`
+selects by batch-hard validation loss instead.
 
 ## Dataset manifest
 
-The repository does not include signature images. Create a CSV manifest with
-these columns:
+The repository does not include signature images. Stage 3 uses the corrected
+manifest schema:
 
 | Column | Meaning |
 | --- | --- |
-| `image_path` | Path to an image; absolute or relative to the manifest directory, unless `--image-root` is provided. |
-| `signer_id` | Signer identifier. For a skilled forgery, use the identifier of the signer being imitated. |
+| `image_path` | Path to an image; absolute or relative to `--image-root` (or the manifest directory when no root is provided). |
+| `dataset` | Dataset identifier, such as `CEDAR`, `BHSig260`, or `SigResize`. |
+| `split` | `train`, `val` (or `validation`), or `test`. |
 | `is_forgery` | `true`/`false` or `1`/`0`. |
-| `split` | `train`, `val` (or `validation`), or optional `test`. |
+| `signer_id` | Globally unique writer ID for a genuine sample; blank for a forgery. |
+| `target_signer_id` | Writer being imitated, populated only when the mapping is supported. |
+| `target_mapping_status` | `verified`, `unverified`, or `unknown` for forgery rows. |
+| `label_source` | Source of the genuine/forgery label. |
+| `mapping_evidence` | Evidence supporting the forgery target mapping. |
 
-Example:
-
-```csv
-image_path,signer_id,is_forgery,split
-signatures/signer_001/genuine_01.png,signer_001,false,train
-signatures/signer_001/genuine_02.png,signer_001,false,train
-signatures/signer_002/forged_01.png,signer_002,true,train
-signatures/validation/signer_101/genuine_01.png,signer_101,false,val
-signatures/validation/signer_102/genuine_01.png,signer_102,false,val
-```
+Genuine rows require a nonempty `signer_id`. A forgery is assigned to a target
+writer only when `target_mapping_status` is `verified`, `target_signer_id` is
+nonempty, and that writer has genuine samples in the same split. In this
+manifest, `verified` means supported by the published dataset protocol; it does
+not claim original per-image provenance verification. Unverified, unknown, and
+malformed forgery mappings are excluded from this training pipeline rather than
+being guessed or treated as random negatives. Writer IDs must be globally unique
+across datasets, and writer identities must remain disjoint across splits.
 
 Keep signers disjoint across train, validation, and test. Test rows are not
 used to train or validate; they are checked for signer overlap. The loader
@@ -119,8 +139,9 @@ dataset applies the project's Stage 2.2 preprocessing path. The path preserves
 grayscale intensity rather than reducing pixels to two levels and whitens the
 estimated paper background to 255. It assumes dark signatures on a white or
 whitish background; the legacy `--ink` option remains accepted for compatibility
-but is ignored. If files are already preprocessed 192 x 384 grayscale images, pass
-`--already-preprocessed`.
+but is ignored. If files are already preprocessed grayscale images at the requested
+dimensions, pass `--already-preprocessed`. The training CLI defaults to 256 x 512 (H x W); set
+`--image_height` and `--image_width` explicitly when using a different supported size.
 
 ### Public-dataset preprocessing (black and white)
 
@@ -144,6 +165,7 @@ python -m training.train_siamese \
 The script saves the best checkpoint to
 `checkpoints/stage3/best_model.pt`. The checkpoint contains model weights,
 embedding dimension, validation loss, epoch and phase, seed, and preprocessing
+settings, plus the loss mode and weights, margin, batch composition, and mining
 settings.
 
 Useful options:
@@ -152,14 +174,21 @@ Useful options:
 --image-root PATH                 Base directory for relative image paths
 --device auto|cpu|cuda|mps        Compute device (auto: CUDA, otherwise CPU)
 --ink auto|light|dark             Legacy compatibility option; ignored
---already-preprocessed            Require 192x384 grayscale input files
+--already-preprocessed            Use fixed-size grayscale inputs (default HxW 256x512)
 --no-pretrained                   Initialize ConvNeXt without pretrained weights
 --phase1-epochs N                 Warm-up epochs (default 5)
---phase2-epochs N                 Fine-tuning epochs (default 20)
+--phase2-epochs N                 Fine-tuning epochs (default 40)
 --signers-per-batch N             P (default 12)
 --genuine-per-signer N            K (default 4)
 --forgeries-per-signer N          F (default 2)
 --margin FLOAT                    Triplet margin (default 0.3)
+--negative-loss-mode MODE         baseline (default) or separate
+--skilled-loss-weight FLOAT       Skilled loss weight (default 1.0)
+--random-loss-weight FLOAT        Random loss weight (default 1.0)
+--hard-negative-mining            Enable train-only mining (requires separate mode)
+--hard-mining-top-k N             Cached candidates per signer/category (default 5)
+--hard-mining-refresh-epochs N    Refresh interval (default 5)
+--hard-mining-start-epoch N       First refresh after this global epoch (default 1)
 --workers N                       DataLoader workers (default 0)
 --seed N                          Random seed (default 42)
 ```

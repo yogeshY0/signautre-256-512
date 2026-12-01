@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import csv
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -24,6 +27,7 @@ from training.stage3_metric_learning import (
     SignatureRecord,
     build_hard_negative_bank,
     load_manifest,
+    read_split,
     separate_negative_triplet_loss,
     triplet_loss,
     validate_checkpoint_image_size,
@@ -67,31 +71,45 @@ class CheckpointImageSizeTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    FIELDNAMES = [
+        "image_path",
+        "dataset",
+        "split",
+        "is_forgery",
+        "signer_id",
+        "target_signer_id",
+        "target_mapping_status",
+    ]
+
+    @classmethod
+    def _write_manifest(cls, manifest: Path, rows: list[dict[str, str]]) -> None:
+        with manifest.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=cls.FIELDNAMES)
+            writer.writeheader()
+            writer.writerows(rows)
+
     def test_records_keep_explicit_train_and_validation_split_tags(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "manifest.csv"
-            with manifest.open("w", newline="", encoding="utf-8") as file:
-                writer = csv.DictWriter(
-                    file,
-                    fieldnames=["image_path", "signer_id", "is_forgery", "split"],
-                )
-                writer.writeheader()
-                writer.writerows(
-                    [
-                        {
-                            "image_path": "train.png",
-                            "signer_id": "signer_a",
-                            "is_forgery": "false",
-                            "split": "train",
-                        },
-                        {
-                            "image_path": "val.png",
-                            "signer_id": "signer_b",
-                            "is_forgery": "false",
-                            "split": "val",
-                        },
-                    ]
-                )
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "train.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "signer_a",
+                        "is_forgery": "false",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "val.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "signer_b",
+                        "is_forgery": "false",
+                        "split": "val",
+                    },
+                ],
+            )
 
             train, validation = load_manifest(manifest)
 
@@ -101,37 +119,332 @@ class ManifestTests(unittest.TestCase):
     def test_rejects_signer_overlap_with_test_split(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "manifest.csv"
-            with manifest.open("w", newline="", encoding="utf-8") as file:
-                writer = csv.DictWriter(
-                    file,
-                    fieldnames=["image_path", "signer_id", "is_forgery", "split"],
-                )
-                writer.writeheader()
-                writer.writerows(
-                    [
-                        {
-                            "image_path": "train.png",
-                            "signer_id": "signer_a",
-                            "is_forgery": "false",
-                            "split": "train",
-                        },
-                        {
-                            "image_path": "val.png",
-                            "signer_id": "signer_b",
-                            "is_forgery": "false",
-                            "split": "val",
-                        },
-                        {
-                            "image_path": "test.png",
-                            "signer_id": "signer_a",
-                            "is_forgery": "false",
-                            "split": "test",
-                        },
-                    ]
-                )
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "train.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "signer_a",
+                        "is_forgery": "false",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "val.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "signer_b",
+                        "is_forgery": "false",
+                        "split": "val",
+                    },
+                    {
+                        "image_path": "test.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "signer_a",
+                        "is_forgery": "false",
+                        "split": "test",
+                    },
+                ],
+            )
 
             with self.assertRaisesRegex(ValueError, "disjoint across train, val, and test"):
                 load_manifest(manifest)
+
+    def test_loads_genuine_and_verified_forgery_and_excludes_unverified(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.csv"
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-001",
+                        "is_forgery": "false",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "verified.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "",
+                        "target_signer_id": "CEDAR-001",
+                        "target_mapping_status": "verified",
+                        "is_forgery": "true",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "unverified.png",
+                        "dataset": "SigResize",
+                        "signer_id": "",
+                        "target_signer_id": "CEDAR-001",
+                        "target_mapping_status": "unverified",
+                        "is_forgery": "true",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "validation.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-002",
+                        "is_forgery": "false",
+                        "split": "val",
+                    },
+                    {
+                        "image_path": "test.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-003",
+                        "is_forgery": "false",
+                        "split": "test",
+                    },
+                ],
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                train, validation = load_manifest(manifest)
+
+        self.assertEqual(
+            [(record.signer_id, record.is_forgery) for record in train],
+            [("CEDAR-001", False), ("CEDAR-001", True)],
+        )
+        self.assertEqual(train[1].target_signer_id, "CEDAR-001")
+        self.assertEqual(train[1].target_mapping_status, "verified")
+        self.assertEqual(len(validation), 1)
+        self.assertNotIn("unverified.png", {record.image_path.name for record in train})
+        self.assertNotIn("test.png", {record.image_path.name for record in train + validation})
+        self.assertIn("SigResize/train/unverified_mapping: 1", output.getvalue())
+        self.assertIn("test rows remain available to read_split", output.getvalue())
+
+    def test_excludes_unknown_and_malformed_forgery_targets_with_reasons(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.csv"
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "train-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-001",
+                        "is_forgery": "false",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "unknown.png",
+                        "dataset": "SigResize",
+                        "target_signer_id": "CEDAR-001",
+                        "target_mapping_status": "unknown",
+                        "is_forgery": "true",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "missing-target.png",
+                        "dataset": "CEDAR",
+                        "target_mapping_status": "verified",
+                        "is_forgery": "true",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "conflicting-signer.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-OTHER",
+                        "target_signer_id": "CEDAR-001",
+                        "target_mapping_status": "verified",
+                        "is_forgery": "true",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "val-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-002",
+                        "is_forgery": "false",
+                        "split": "val",
+                    },
+                ],
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                train, _ = load_manifest(manifest)
+
+        self.assertEqual(len(train), 1)
+        self.assertIn("unknown_mapping: 1", output.getvalue())
+        self.assertIn("verified_mapping_missing_target_signer_id: 1", output.getvalue())
+        self.assertIn("forgery_signer_id_must_be_blank: 1", output.getvalue())
+
+    def test_signature_dataset_uses_target_identity_for_verified_forgery_label(self) -> None:
+        genuine = SignatureRecord(Path("genuine.png"), "writer-a", False)
+        forgery = SignatureRecord(
+            Path("forgery.png"),
+            "writer-a",
+            True,
+            target_signer_id="writer-a",
+            target_mapping_status="verified",
+        )
+        dataset = SignatureDataset(
+            [genuine, forgery],
+            {"writer-a": 0},
+            already_preprocessed=True,
+        )
+        with mock.patch(
+            "training.stage3_metric_learning.load_preprocessed_image",
+            return_value=np.full((256, 512), 255, dtype=np.uint8),
+        ):
+            _, genuine_label, genuine_is_forgery = dataset[0]
+            _, forgery_label, forgery_is_forgery = dataset[1]
+
+        self.assertEqual(genuine_label, forgery_label)
+        self.assertFalse(genuine_is_forgery)
+        self.assertTrue(forgery_is_forgery)
+
+    def test_rejects_genuine_rows_without_signer_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.csv"
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "missing-id.png",
+                        "dataset": "CEDAR",
+                        "is_forgery": "false",
+                        "split": "train",
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "genuine sample requires signer_id"):
+                load_manifest(manifest)
+
+    def test_rejects_target_writer_crossing_splits(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.csv"
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "train-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-001",
+                        "is_forgery": "false",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "train-val-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-002",
+                        "is_forgery": "false",
+                        "split": "val",
+                    },
+                    {
+                        "image_path": "forgery.png",
+                        "dataset": "CEDAR",
+                        "target_signer_id": "CEDAR-001",
+                        "target_mapping_status": "verified",
+                        "is_forgery": "true",
+                        "split": "val",
+                    },
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "target identities must be disjoint"):
+                load_manifest(manifest)
+
+    def test_excludes_verified_forgery_without_genuine_target_in_same_split(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.csv"
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "train-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-001",
+                        "is_forgery": "false",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "val-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-002",
+                        "is_forgery": "false",
+                        "split": "val",
+                    },
+                    {
+                        "image_path": "forgery-no-target-writer.png",
+                        "dataset": "CEDAR",
+                        "target_signer_id": "CEDAR-003",
+                        "target_mapping_status": "verified",
+                        "is_forgery": "true",
+                        "split": "train",
+                    },
+                ],
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                train, _ = load_manifest(manifest)
+
+        self.assertEqual(len(train), 1)
+        self.assertIn("target_not_in_genuine_manifest: 1", output.getvalue())
+
+    def test_read_split_normalizes_verified_forgery_and_returns_only_requested_split(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.csv"
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "image_path": "train-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-001",
+                        "is_forgery": "false",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "train-forgery.png",
+                        "dataset": "CEDAR",
+                        "target_signer_id": "CEDAR-001",
+                        "target_mapping_status": "verified",
+                        "is_forgery": "true",
+                        "split": "train",
+                    },
+                    {
+                        "image_path": "val-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-002",
+                        "is_forgery": "false",
+                        "split": "val",
+                    },
+                    {
+                        "image_path": "test-genuine.png",
+                        "dataset": "CEDAR",
+                        "signer_id": "CEDAR-003",
+                        "is_forgery": "false",
+                        "split": "test",
+                    },
+                    {
+                        "image_path": "test-forgery.png",
+                        "dataset": "CEDAR",
+                        "target_signer_id": "CEDAR-003",
+                        "target_mapping_status": "verified",
+                        "is_forgery": "true",
+                        "split": "test",
+                    },
+                    {
+                        "image_path": "test-unverified.png",
+                        "dataset": "SigResize",
+                        "target_signer_id": "CEDAR-003",
+                        "target_mapping_status": "unverified",
+                        "is_forgery": "true",
+                        "split": "test",
+                    },
+                ],
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                records = read_split(manifest, directory, {"test"})
+
+        self.assertEqual(
+            [(record.image_path.name, record.signer_id, record.is_forgery) for record in records],
+            [
+                ("test-genuine.png", "CEDAR-003", False),
+                ("test-forgery.png", "CEDAR-003", True),
+            ],
+        )
+        self.assertTrue(all(record.split == "test" for record in records))
+        self.assertIn("SigResize/test/unverified_mapping: 1", output.getvalue())
 
 
 class PreprocessingSizeTests(unittest.TestCase):
@@ -155,7 +468,13 @@ class PKBatchSamplerTests(unittest.TestCase):
             for signer in ("a", "b")
             for index in range(3)
         ] + [
-            SignatureRecord(Path(f"{signer}-forgery.png"), signer, True)
+            SignatureRecord(
+                Path(f"{signer}-forgery.png"),
+                "",
+                True,
+                target_signer_id=signer,
+                target_mapping_status="verified",
+            )
             for signer in ("a", "b")
         ]
         sampler = PKBatchSampler(
@@ -170,9 +489,11 @@ class PKBatchSamplerTests(unittest.TestCase):
         selected = [records[index] for index in batch]
         self.assertEqual(len(batch), 6)
         for signer in ("a", "b"):
-            signer_records = [record for record in selected if record.signer_id == signer]
+            signer_records = [record for record in selected if record.identity_id == signer]
             self.assertEqual(sum(not record.is_forgery for record in signer_records), 2)
-            self.assertEqual(sum(record.is_forgery for record in signer_records), 1)
+            skilled = [record for record in signer_records if record.is_forgery]
+            self.assertEqual(len(skilled), 1)
+            self.assertEqual(skilled[0].target_signer_id, signer)
 
     def test_epoch_controls_reproducible_sampling(self) -> None:
         records = [
@@ -194,6 +515,143 @@ class PKBatchSamplerTests(unittest.TestCase):
         records = [SignatureRecord(Path("a.png"), "a", False)]
         with self.assertRaisesRegex(ValueError, "need at least"):
             PKBatchSampler(records, signers_per_batch=2, genuine_per_signer=2)
+
+    def test_reduces_p_for_insufficient_writers_and_reports_missing_forgery_candidates(self) -> None:
+        records = [
+            SignatureRecord(Path(f"{signer}-{index}.png"), signer, False)
+            for signer, count in (("a", 3), ("b", 2), ("c", 1))
+            for index in range(count)
+        ]
+        records.append(
+            SignatureRecord(
+                Path("a-forgery.png"),
+                "",
+                True,
+                target_signer_id="a",
+                target_mapping_status="verified",
+            )
+        )
+        sampler = PKBatchSampler(
+            records,
+            signers_per_batch=12,
+            genuine_per_signer=2,
+            forgeries_per_signer=2,
+        )
+
+        self.assertEqual(sampler.signers_per_batch, 2)
+        self.assertEqual(sampler.insufficient_genuine_signers, 1)
+        summary = sampler.eligibility_summary
+        self.assertEqual(summary["requested_P"], 12)
+        self.assertEqual(summary["actual_P"], 2)
+        self.assertEqual(summary["writers_with_partial_F"], 1)
+        self.assertEqual(summary["writers_with_no_skilled_candidates"], 1)
+        batch = next(iter(sampler))
+        self.assertEqual(len(batch), 5)
+        self.assertEqual(len(set(batch)), len(batch))
+        self.assertEqual(sampler.batch_participation[0]["writers"], 2)
+
+    def test_excludes_unverified_and_invalid_forgery_rows(self) -> None:
+        records = [
+            SignatureRecord(Path(f"{signer}-{index}.png"), signer, False)
+            for signer in ("a", "b")
+            for index in range(2)
+        ]
+        records.extend(
+            [
+                SignatureRecord(
+                    Path("unverified.png"),
+                    "",
+                    True,
+                    target_signer_id="a",
+                    target_mapping_status="unverified",
+                ),
+                SignatureRecord(
+                    Path("missing-target.png"),
+                    "",
+                    True,
+                    target_mapping_status="verified",
+                ),
+            ]
+        )
+        sampler = PKBatchSampler(
+            records,
+            signers_per_batch=2,
+            genuine_per_signer=2,
+            forgeries_per_signer=2,
+        )
+
+        self.assertEqual(
+            sampler.excluded_forgery_counts,
+            {"mapping_not_verified": 1, "missing_target_signer_id": 1},
+        )
+        batch = next(iter(sampler))
+        self.assertNotIn(4, batch)
+        self.assertNotIn(5, batch)
+
+    def test_rejects_test_records_and_prevents_split_mixing(self) -> None:
+        train = [
+            SignatureRecord(Path(f"{signer}-{index}.png"), signer, False, split="train")
+            for signer in ("a", "b")
+            for index in range(2)
+        ]
+        with self.assertRaisesRegex(ValueError, "test-split"):
+            PKBatchSampler(
+                train + [SignatureRecord(Path("test.png"), "c", False, split="test")],
+                signers_per_batch=2,
+                genuine_per_signer=2,
+            )
+        validation = [
+            SignatureRecord(Path(f"{signer}-{index}.png"), signer, False, split="val")
+            for signer in ("a", "b")
+            for index in range(2)
+        ]
+        with self.assertRaisesRegex(ValueError, "expected 'train' records"):
+            PKBatchSampler(
+                validation,
+                signers_per_batch=2,
+                genuine_per_signer=2,
+                expected_split="train",
+            )
+
+    def test_builds_existing_p12_k4_f2_configuration_without_duplicate_samples(self) -> None:
+        records = []
+        for writer in range(12):
+            signer = f"writer-{writer}"
+            records.extend(
+                SignatureRecord(Path(f"{signer}-genuine-{index}.png"), signer, False)
+                for index in range(4)
+            )
+            forgery_count = 1 if writer == 10 else 0 if writer == 11 else 2
+            records.extend(
+                SignatureRecord(
+                    Path(f"{signer}-forgery-{index}.png"),
+                    "",
+                    True,
+                    target_signer_id=signer,
+                    target_mapping_status="verified",
+                )
+                for index in range(forgery_count)
+            )
+
+        sampler = PKBatchSampler(
+            records,
+            signers_per_batch=12,
+            genuine_per_signer=4,
+            forgeries_per_signer=2,
+            seed=13,
+        )
+        batch = next(iter(sampler))
+        selected = [records[index] for index in batch]
+        self.assertEqual(sampler.signers_per_batch, 12)
+        self.assertEqual(len(set(batch)), len(batch))
+        self.assertEqual(len({record.identity_id for record in selected}), 12)
+        for signer in {record.identity_id for record in selected}:
+            signer_records = [record for record in selected if record.identity_id == signer]
+            self.assertEqual(sum(not record.is_forgery for record in signer_records), 4)
+            self.assertLessEqual(sum(record.is_forgery for record in signer_records), 2)
+        self.assertEqual(sampler.eligibility_summary["writers_with_full_F"], 10)
+        self.assertEqual(sampler.eligibility_summary["writers_with_partial_F"], 1)
+        self.assertEqual(sampler.eligibility_summary["writers_with_no_skilled_candidates"], 1)
 
 
 class BalancedSamplerTests(unittest.TestCase):
@@ -412,6 +870,16 @@ class SeparateNegativeLossTests(unittest.TestCase):
                 torch.tensor([False, False]),
             )
 
+    def test_rejects_when_weights_disable_the_only_available_category(self) -> None:
+        with self.assertRaisesRegex(ValueError, "disable all available"):
+            separate_negative_triplet_loss(
+                torch.tensor([[0.0], [1.0], [0.2]]),
+                torch.tensor([0, 0, 0]),
+                torch.tensor([False, False, True]),
+                skilled_weight=0.0,
+                random_weight=1.0,
+            )
+
     def test_rejects_invalid_weights(self) -> None:
         with self.assertRaisesRegex(ValueError, "weights cannot be negative"):
             separate_negative_triplet_loss(
@@ -436,10 +904,24 @@ class HardNegativeBankTests(unittest.TestCase):
         return [
             SignatureRecord(Path("a_g1.png"), "a", False, split="train"),
             SignatureRecord(Path("a_g2.png"), "a", False, split="train"),
-            SignatureRecord(Path("a_f.png"), "a", True, split="train"),
+            SignatureRecord(
+                Path("a_f.png"),
+                "a",
+                True,
+                split="train",
+                target_signer_id="a",
+                target_mapping_status="verified",
+            ),
             SignatureRecord(Path("b_g1.png"), "b", False, split="train"),
             SignatureRecord(Path("b_g2.png"), "b", False, split="train"),
-            SignatureRecord(Path("b_f.png"), "b", True, split="train"),
+            SignatureRecord(
+                Path("b_f.png"),
+                "b",
+                True,
+                split="train",
+                target_signer_id="b",
+                target_mapping_status="verified",
+            ),
         ]
 
     def test_builds_category_correct_candidates_from_train_only(self) -> None:
@@ -485,6 +967,63 @@ class HardNegativeBankTests(unittest.TestCase):
                 {"a": 0, "b": 1},
             )
 
+    def test_random_negative_bank_contains_only_genuine_other_writer_samples(self) -> None:
+        embeddings = np.asarray(
+            [
+                [1.0, 0.0],
+                [0.99, 0.1],
+                [0.95, 0.3],
+                [0.98, 0.2],
+                [0.97, 0.24],
+                [-1.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        bank = build_hard_negative_bank(
+            self._training_records(), embeddings, {"a": 0, "b": 1}, top_k=5
+        )
+
+        genuine_b = torch.tensor([[0.98, 0.2], [0.97, 0.24]])
+        genuine_b = torch.nn.functional.normalize(genuine_b, dim=1)
+        self.assertEqual(len(bank.random_by_signer[0]), 2)
+        for candidate in bank.random_by_signer[0]:
+            self.assertTrue(any(torch.allclose(candidate, value) for value in genuine_b))
+        genuine_a = torch.tensor([[1.0, 0.0], [0.99, 0.1]])
+        genuine_a = torch.nn.functional.normalize(genuine_a, dim=1)
+        self.assertEqual(len(bank.random_by_signer[1]), 2)
+        for candidate in bank.random_by_signer[1]:
+            self.assertTrue(any(torch.allclose(candidate, value) for value in genuine_a))
+
+    def test_unverified_forgery_is_not_added_to_skilled_negative_bank(self) -> None:
+        records = self._training_records() + [
+            SignatureRecord(
+                Path("a_unverified.png"),
+                "a",
+                True,
+                split="train",
+                target_signer_id="a",
+                target_mapping_status="unverified",
+            )
+        ]
+        embeddings = np.asarray(
+            [
+                [1.0, 0.0],
+                [0.99, 0.1],
+                [0.95, 0.3],
+                [0.98, 0.2],
+                [0.97, 0.24],
+                [-1.0, 0.0],
+                [0.94, 0.34],
+            ],
+            dtype=np.float32,
+        )
+        with self.assertWarnsRegex(RuntimeWarning, "excluded 1 forged records"):
+            bank = build_hard_negative_bank(
+                records, embeddings, {"a": 0, "b": 1}, top_k=5
+            )
+
+        self.assertEqual(bank.skilled_candidate_count, 2)
+
     def test_cached_random_negatives_cover_a_missing_batch_category(self) -> None:
         embeddings = np.asarray(
             [
@@ -519,6 +1058,46 @@ class HardNegativeBankTests(unittest.TestCase):
         loss.backward()
         self.assertIsNotNone(anchors.grad)
         self.assertTrue(torch.isfinite(anchors.grad).all())
+
+    def test_hard_negative_candidates_are_detached_and_dimension_checked(self) -> None:
+        cached = torch.tensor([[0.0, 1.0]], requires_grad=True)
+        bank = HardNegativeBank(
+            skilled_by_signer={},
+            random_by_signer={0: cached},
+        )
+        anchors = torch.tensor([[1.0, 0.0], [0.9, 0.1]], requires_grad=True)
+        loss, _ = separate_negative_triplet_loss(
+            anchors,
+            torch.tensor([0, 0]),
+            torch.tensor([False, False]),
+            hard_negative_bank=bank,
+        )
+        loss.backward()
+        self.assertIsNone(cached.grad)
+        self.assertIsNotNone(anchors.grad)
+
+        invalid_bank = HardNegativeBank(
+            skilled_by_signer={},
+            random_by_signer={0: torch.ones(1, 3)},
+        )
+        with self.assertRaisesRegex(ValueError, "must have shape"):
+            separate_negative_triplet_loss(
+                anchors.detach(),
+                torch.tensor([0, 0]),
+                torch.tensor([False, False]),
+                hard_negative_bank=invalid_bank,
+            )
+        nonfinite_bank = HardNegativeBank(
+            skilled_by_signer={},
+            random_by_signer={0: torch.tensor([[float("nan"), 1.0]])},
+        )
+        with self.assertRaisesRegex(ValueError, "must be finite"):
+            separate_negative_triplet_loss(
+                anchors.detach(),
+                torch.tensor([0, 0]),
+                torch.tensor([False, False]),
+                hard_negative_bank=nonfinite_bank,
+            )
 
 
 class SiameseModelTests(unittest.TestCase):

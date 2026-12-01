@@ -4,6 +4,7 @@ __pycache__/
 .DS_Store
 data/
 checkpoints/
+best_model.pt
 
 # Datasets and generated pixels: never commit images or archives.
 dataset/

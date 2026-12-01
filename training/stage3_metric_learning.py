@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import random
+import warnings
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Literal, Mapping, Sequence
@@ -38,11 +40,24 @@ class SignatureRecord:
     is_forgery: bool
     dataset: str = ""
     split: str = ""
+    target_signer_id: str = ""
+    target_mapping_status: str = ""
+
+    @property
+    def identity_id(self) -> str:
+        """Return the identity used to group a sample for metric learning.
+
+        For corrected-manifest forgeries, this is the explicit target ID. Legacy
+        evaluation records retain their historical ``signer_id`` value.
+        """
+        if self.is_forgery and self.target_signer_id:
+            return self.target_signer_id
+        return self.signer_id
 
 
 @dataclass(frozen=True)
 class HardNegativeBank:
-    """Detached train-split embeddings for per-signer hard-negative mining."""
+    """Detached train embeddings, stale between the configured bank refreshes."""
 
     skilled_by_signer: dict[int, Tensor]
     random_by_signer: dict[int, Tensor]
@@ -59,11 +74,11 @@ class HardNegativeBank:
         """Move cached embeddings once, avoiding repeated host-to-device copies."""
         return HardNegativeBank(
             skilled_by_signer={
-                signer: embeddings.to(device)
+                signer: embeddings.detach().to(device)
                 for signer, embeddings in self.skilled_by_signer.items()
             },
             random_by_signer={
-                signer: embeddings.to(device)
+                signer: embeddings.detach().to(device)
                 for signer, embeddings in self.random_by_signer.items()
             },
         )
@@ -97,19 +112,53 @@ def load_manifest(
     manifest_path: str | Path,
     image_root: str | Path | None = None,
 ) -> tuple[list[SignatureRecord], list[SignatureRecord]]:
-    """Load train/validation rows from a signer-disjoint CSV manifest.
+    """Load genuine and protocol-supported forgery rows from the corrected manifest.
 
-    Required columns: ``image_path,signer_id,is_forgery,split``. Relative image
-    paths are resolved from ``image_root`` or the manifest's directory. Forgeries
-    must use the ID of the signer they imitate.
+    Corrected forgery rows use ``target_signer_id`` and
+    ``target_mapping_status``; their CSV ``signer_id`` is intentionally blank.
+    Internally, :attr:`SignatureRecord.signer_id` is set to the effective target
+    identity so existing metric-learning/evaluation consumers keep their label
+    convention. Unverified, unknown, and malformed mappings are excluded and
+    summarized by reason. Test rows are validated for split leakage but never returned.
     """
     manifest = Path(manifest_path).expanduser().resolve()
-    # Relative paths are rooted at image_root when provided, otherwise beside the CSV.
     root = Path(image_root).expanduser().resolve() if image_root else manifest.parent
-    required = {"image_path", "signer_id", "is_forgery", "split"}
-    train: list[SignatureRecord] = []
-    validation: list[SignatureRecord] = []
-    test_signers: set[str] = set()
+    records_by_split = _load_corrected_manifest_records(manifest, root)
+    train = records_by_split["train"]
+    validation = records_by_split["val"]
+    if not train or not validation:
+        raise ValueError("manifest must contain at least one train row and one val row")
+    return train, validation
+
+
+def _load_corrected_manifest_records(
+    manifest: Path,
+    root: Path,
+) -> dict[str, list[SignatureRecord]]:
+    """Parse and validate all corrected-manifest splits with shared label rules."""
+    required = {
+        "image_path",
+        "dataset",
+        "is_forgery",
+        "split",
+        "signer_id",
+        "target_signer_id",
+        "target_mapping_status",
+    }
+    records_by_split: dict[str, list[SignatureRecord]] = {
+        "train": [],
+        "val": [],
+        "test": [],
+    }
+    before: Counter[tuple[str, str, str]] = Counter()
+    after: Counter[tuple[str, str, str]] = Counter()
+    exclusions: Counter[tuple[str, str, str]] = Counter()
+    held_out_test: Counter[str] = Counter()
+    parsed_rows: list[
+        tuple[int, dict[str, str | None], str, bool, str, str, str, str]
+    ] = []
+    genuine_by_split: dict[str, set[str]] = {}
+    identity_splits: dict[str, set[str]] = {}
 
     with manifest.open(newline="", encoding="utf-8") as file:
         reader = csv.DictReader(file)
@@ -118,49 +167,146 @@ def load_manifest(
             raise ValueError(f"manifest is missing required columns: {', '.join(sorted(missing))}")
 
         for row_number, row in enumerate(reader, start=2):
-            image_path = row["image_path"].strip()
-            signer_id = row["signer_id"].strip()
-            split = row["split"].strip().lower()
-            if not image_path or not signer_id:
-                raise ValueError(
-                    f"manifest row {row_number}: image_path and signer_id cannot be empty"
-                )
+            image_path = (row.get("image_path") or "").strip()
+            signer_id = (row.get("signer_id") or "").strip()
+            target_signer_id = (row.get("target_signer_id") or "").strip()
+            mapping_status = (row.get("target_mapping_status") or "").strip().lower()
+            dataset = (row.get("dataset") or "").strip() or "unknown"
+            split = (row.get("split") or "").strip().lower()
             if split not in {"train", "val", "validation", "test"}:
                 raise ValueError(
                     f"manifest row {row_number}: split must be train, val, or test"
                 )
-
-            path = Path(image_path).expanduser()
-            if not path.is_absolute():
-                path = root / path
-            record = SignatureRecord(
-                image_path=path.resolve(),
-                signer_id=signer_id,
-                is_forgery=_parse_bool(row["is_forgery"], row_number=row_number),
-                # Optional column: evaluation groups its report by it, training ignores it.
-                dataset=(row.get("dataset") or "").strip(),
-                split="val" if split == "validation" else split,
+            if not image_path:
+                raise ValueError(f"manifest row {row_number}: image_path cannot be empty")
+            is_forgery = _parse_bool(
+                row.get("is_forgery") or "", row_number=row_number
             )
-            if split == "train":
-                train.append(record)
-            elif split in {"val", "validation"}:
-                validation.append(record)
-            else:
-                test_signers.add(signer_id)
+            normalized_split = "val" if split == "validation" else split
+            row_kind = "forgery" if is_forgery else "genuine"
+            before[(dataset, normalized_split, row_kind)] += 1
+            if normalized_split == "test":
+                held_out_test[dataset] += 1
+            if not is_forgery:
+                if not signer_id:
+                    raise ValueError(
+                        f"manifest row {row_number}: genuine sample requires signer_id"
+                    )
+                genuine_by_split.setdefault(normalized_split, set()).add(signer_id)
+                identity_splits.setdefault(signer_id, set()).add(normalized_split)
+            elif mapping_status == "verified" and target_signer_id:
+                identity_splits.setdefault(target_signer_id, set()).add(normalized_split)
+            parsed_rows.append(
+                (
+                    row_number,
+                    row,
+                    normalized_split,
+                    is_forgery,
+                    signer_id,
+                    target_signer_id,
+                    mapping_status,
+                    dataset,
+                )
+            )
 
-    if not train or not validation:
-        raise ValueError("manifest must contain at least one train row and one val row")
+    split_overlap = {
+        signer: sorted(splits) for signer, splits in identity_splits.items() if len(splits) > 1
+    }
+    if split_overlap:
+        examples = ", ".join(sorted(split_overlap)[:5])
+        raise ValueError(
+            f"writer or target identities must be disjoint across train, val, and test: {examples}"
+        )
 
-    train_signers = {record.signer_id for record in train}
-    validation_signers = {record.signer_id for record in validation}
-    # Keep every signer confined to one split so validation does not leak identities.
-    overlap = (train_signers & validation_signers) | (train_signers & test_signers) | (
-        validation_signers & test_signers
-    )
-    if overlap:
-        examples = ", ".join(sorted(overlap)[:5])
-        raise ValueError(f"signers must be disjoint across train, val, and test: {examples}")
-    return train, validation
+    genuine_ids = set().union(*genuine_by_split.values()) if genuine_by_split else set()
+    for (
+        row_number,
+        row,
+        split,
+        is_forgery,
+        signer_id,
+        target_signer_id,
+        mapping_status,
+        dataset,
+    ) in parsed_rows:
+        image_path = (row.get("image_path") or "").strip()
+        effective_signer_id = signer_id
+        if is_forgery:
+            reason = ""
+            if mapping_status == "unverified":
+                reason = "unverified_mapping"
+            elif mapping_status == "unknown":
+                reason = "unknown_mapping"
+            elif mapping_status != "verified":
+                reason = f"invalid_mapping_status:{mapping_status or 'blank'}"
+            elif signer_id:
+                reason = "forgery_signer_id_must_be_blank"
+            elif not target_signer_id:
+                reason = "verified_mapping_missing_target_signer_id"
+            elif target_signer_id not in genuine_by_split.get(split, set()):
+                reason = (
+                    "target_not_in_genuine_manifest"
+                    if target_signer_id not in genuine_ids
+                    else "target_has_no_genuine_sample_in_same_split"
+                )
+            if reason:
+                exclusions[(dataset, split, reason)] += 1
+                continue
+            effective_signer_id = target_signer_id
+        path = Path(image_path).expanduser()
+        if not path.is_absolute():
+            path = root / path
+        record = SignatureRecord(
+            image_path=path.resolve(),
+            signer_id=effective_signer_id,
+            is_forgery=is_forgery,
+            dataset=dataset,
+            split=split,
+            target_signer_id=target_signer_id if is_forgery else "",
+            target_mapping_status=mapping_status if is_forgery else "",
+        )
+
+        after[(dataset, split, "forgery" if is_forgery else "genuine")] += 1
+        records_by_split[split].append(record)
+
+    _print_manifest_filter_counts(before, after, exclusions, held_out_test)
+    return records_by_split
+
+
+def _print_manifest_filter_counts(
+    before: Counter[tuple[str, str, str]],
+    after: Counter[tuple[str, str, str]],
+    exclusions: Counter[tuple[str, str, str]],
+    held_out_test: Counter[str],
+) -> None:
+    """Print per-dataset counts before/after eligibility filtering and exclusions."""
+    groups = sorted({(dataset, split) for dataset, split, _ in before})
+    print("manifest counts before mapping filtering (dataset/split genuine/forgery):")
+    for dataset, split in groups:
+        genuine = before[(dataset, split, "genuine")]
+        forgery = before[(dataset, split, "forgery")]
+        print(f"  {dataset}/{split}: genuine={genuine}, forgery={forgery}")
+
+    eligible_groups = sorted({(dataset, split) for dataset, split, _ in after})
+    print("eligible manifest counts after mapping filtering:")
+    for dataset, split in eligible_groups:
+        genuine = after[(dataset, split, "genuine")]
+        forgery = after[(dataset, split, "forgery")]
+        print(f"  {dataset}/{split}: genuine={genuine}, verified_skilled={forgery}")
+    print("forgeries excluded by mapping reason:")
+    if exclusions:
+        for (dataset, split, reason), count in sorted(exclusions.items()):
+            print(f"  {dataset}/{split}/{reason}: {count}")
+    else:
+        print("  none")
+    if held_out_test:
+        counts = ", ".join(
+            f"{dataset}={count}" for dataset, count in sorted(held_out_test.items())
+        )
+        print(
+            "test rows remain available to read_split and are not returned by "
+            f"load_manifest: {counts}"
+        )
 
 
 def validate_checkpoint_image_size(
@@ -222,34 +368,32 @@ def read_split(
     scoring exactly the same records.
 
     Args:
-        manifest: CSV manifest with ``image_path,signer_id,is_forgery,split``. The
-            optional ``dataset`` column is carried into ``SignatureRecord.dataset`` and
-            drives the per-dataset report in :mod:`training.evaluate`.
+        manifest: Corrected CSV manifest with explicit target mapping status and IDs.
+            Verified forged rows are normalized to their target writer; unverified or
+            malformed forged rows are excluded.
         root: Directory used to resolve relative image paths.
-        splits: Lower-case split names to keep, e.g. ``{"val", "validation"}``.
+        splits: Split names to keep, e.g. ``{"val", "validation"}``. All rows are
+            validated for target identity leakage before the requested split is returned.
 
     Raises:
-        ValueError: If no row matches ``splits``.
+        ValueError: If the manifest is invalid or no row matches ``splits``.
     """
     manifest_path = Path(manifest).expanduser().resolve()
     image_root = Path(root).expanduser().resolve()
-    wanted = {name.strip().lower() for name in splits}
-    records: list[SignatureRecord] = []
-    with manifest_path.open(newline="", encoding="utf-8") as file:
-        for row in csv.DictReader(file):
-            if row["split"].strip().lower() not in wanted:
-                continue
-            path = Path(row["image_path"].strip()).expanduser()
-            split_name = row["split"].strip().lower()
-            records.append(
-                SignatureRecord(
-                    image_path=(path if path.is_absolute() else image_root / path).resolve(),
-                    signer_id=row["signer_id"].strip(),
-                    is_forgery=row["is_forgery"].strip().lower() in {"1", "true", "yes"},
-                    dataset=(row.get("dataset") or "").strip(),
-                    split=split_name,
-                )
-            )
+    wanted = {
+        "val" if name.strip().lower() == "validation" else name.strip().lower()
+        for name in splits
+    }
+    invalid = wanted.difference({"train", "val", "test"})
+    if invalid:
+        raise ValueError(f"unsupported split selection: {sorted(invalid)}")
+    records_by_split = _load_corrected_manifest_records(manifest_path, image_root)
+    records = [
+        record
+        for split in ("train", "val", "test")
+        if split in wanted
+        for record in records_by_split[split]
+    ]
     if not records:
         raise ValueError(f"no manifest rows for splits {sorted(wanted)}")
     return records
@@ -324,6 +468,7 @@ class PKBatchSampler(Sampler[list[int]]):
         forgeries_per_signer: int = 0,
         balance_datasets: bool = False,
         seed: int = 42,
+        expected_split: Literal["train", "val"] | None = None,
     ) -> None:
         if signers_per_batch < 2:
             raise ValueError("signers_per_batch must be at least 2")
@@ -332,31 +477,71 @@ class PKBatchSampler(Sampler[list[int]]):
         if forgeries_per_signer < 0:
             raise ValueError("forgeries_per_signer cannot be negative")
 
-        self.signers_per_batch = signers_per_batch
+        provided_splits = {
+            "val" if record.split.lower() == "validation" else record.split.lower()
+            for record in records
+            if record.split
+        }
+        if "test" in provided_splits:
+            raise ValueError("PK sampling cannot include test-split records")
+        if len(provided_splits) > 1:
+            raise ValueError("PK sampling cannot mix records from different splits")
+        if (
+            expected_split is not None
+            and provided_splits
+            and provided_splits != {expected_split}
+        ):
+            raise ValueError(
+                f"PK sampler expected {expected_split!r} records, found "
+                f"{sorted(provided_splits)}"
+            )
+
+        self.requested_signers_per_batch = signers_per_batch
         self.genuine_per_signer = genuine_per_signer
         self.forgeries_per_signer = forgeries_per_signer
         self.balance_datasets = balance_datasets
         self.seed = seed
         self.epoch = 0
-        # Keep genuine and forged record indices separate for each signer.
+        self.excluded_forgery_counts: Counter[str] = Counter()
+        # Keep genuine and verified, target-matched forgery indices separate.
         self.by_signer: dict[str, dict[bool, list[int]]] = {}
         self.signer_dataset: dict[str, str] = {}
         for index, record in enumerate(records):
-            groups = self.by_signer.setdefault(record.signer_id, {False: [], True: []})
+            if not record.is_forgery:
+                if not record.signer_id:
+                    raise ValueError("genuine records require a nonempty signer_id")
+                signer_id = record.signer_id
+            else:
+                signer_id = record.target_signer_id.strip()
+                if record.target_mapping_status.strip().lower() != "verified":
+                    self.excluded_forgery_counts["mapping_not_verified"] += 1
+                    continue
+                if not signer_id:
+                    self.excluded_forgery_counts["missing_target_signer_id"] += 1
+                    continue
+                if record.signer_id and record.signer_id != signer_id:
+                    self.excluded_forgery_counts["signer_id_conflicts_with_target"] += 1
+                    continue
+
+            groups = self.by_signer.setdefault(signer_id, {False: [], True: []})
             groups[record.is_forgery].append(index)
-            self.signer_dataset.setdefault(record.signer_id, record.dataset or "unknown")
+            self.signer_dataset.setdefault(signer_id, record.dataset or "unknown")
 
         self.eligible_signers = [
             signer
             for signer, groups in self.by_signer.items()
             if len(groups[False]) >= genuine_per_signer
         ]
-        # Each batch needs enough genuine samples per signer to form positives.
-        if len(self.eligible_signers) < signers_per_batch:
+        self.insufficient_genuine_signers = len(self.by_signer) - len(self.eligible_signers)
+        if len(self.eligible_signers) < 2:
             raise ValueError(
-                f"need at least {signers_per_batch} signers with "
+                f"need at least 2 signers with "
                 f"{genuine_per_signer} genuine images; found {len(self.eligible_signers)}"
             )
+        # Keep P at the requested size when possible; otherwise use every eligible
+        # writer without replacement and expose the reduced value to the caller.
+        self.signers_per_batch = min(signers_per_batch, len(self.eligible_signers))
+        self.batch_participation: list[dict[str, int]] = []
 
         # Optional equal-share sampling: partition the eligible signers by corpus once,
         # so every batch can draw a quota from each dataset without touching the index.
@@ -365,6 +550,33 @@ class PKBatchSampler(Sampler[list[int]]):
             by_dataset.setdefault(self.signer_dataset[signer], []).append(signer)
         self.signers_by_dataset = {
             name: sorted(signers) for name, signers in sorted(by_dataset.items())
+        }
+        self.full_skilled_writers = sum(
+            len(self.by_signer[signer][True]) >= forgeries_per_signer
+            for signer in self.eligible_signers
+        ) if forgeries_per_signer else 0
+        self.partial_skilled_writers = sum(
+            0 < len(self.by_signer[signer][True]) < forgeries_per_signer
+            for signer in self.eligible_signers
+        )
+        self.no_skilled_writers = sum(
+            len(self.by_signer[signer][True]) == 0
+            for signer in self.eligible_signers
+        )
+
+    @property
+    def eligibility_summary(self) -> dict[str, int]:
+        """Return requested/actual batch sizes and writer-level sample eligibility."""
+        return {
+            "requested_P": self.requested_signers_per_batch,
+            "actual_P": self.signers_per_batch,
+            "K": self.genuine_per_signer,
+            "F": self.forgeries_per_signer,
+            "eligible_writers": len(self.eligible_signers),
+            "insufficient_genuine_writers": self.insufficient_genuine_signers,
+            "writers_with_full_F": self.full_skilled_writers,
+            "writers_with_partial_F": self.partial_skilled_writers,
+            "writers_with_no_skilled_candidates": self.no_skilled_writers,
         }
 
     def __len__(self) -> int:
@@ -408,19 +620,35 @@ class PKBatchSampler(Sampler[list[int]]):
     def __iter__(self) -> Iterator[list[int]]:
         # A local seeded RNG makes each epoch reproducible without changing global RNG.
         rng = random.Random(self.seed + self.epoch)
+        self.batch_participation = []
         for _ in range(len(self)):
             if self.balance_datasets:
                 signer_batch = self._balanced_signer_batch(rng)
             else:
                 signer_batch = rng.sample(self.eligible_signers, self.signers_per_batch)
             indices: list[int] = []
+            full_f = partial_f = no_f = 0
             for signer in signer_batch:
                 groups = self.by_signer[signer]
                 indices.extend(rng.sample(groups[False], self.genuine_per_signer))
-                # Not every signer has forgeries; use all available up to the cap.
                 forgery_count = min(self.forgeries_per_signer, len(groups[True]))
+                if self.forgeries_per_signer:
+                    if forgery_count == self.forgeries_per_signer:
+                        full_f += 1
+                    elif forgery_count:
+                        partial_f += 1
+                    else:
+                        no_f += 1
                 if forgery_count:
                     indices.extend(rng.sample(groups[True], forgery_count))
+            self.batch_participation.append(
+                {
+                    "writers": len(signer_batch),
+                    "writers_with_full_F": full_f,
+                    "writers_with_partial_F": partial_f,
+                    "writers_with_no_skilled_candidates": no_f,
+                }
+            )
             yield indices
 
 
@@ -581,7 +809,7 @@ def _category_triplet_loss(
         candidate_distances = distances[signer_anchors]
         mined = None if hard_negatives is None else hard_negatives.get(int(signer_value))
         if mined is not None and mined.numel():
-            mined = mined.to(device=embeddings.device, dtype=embeddings.dtype)
+            mined = mined.detach().to(device=embeddings.device, dtype=embeddings.dtype)
             mined_distances = torch.cdist(
                 embeddings[signer_anchors].float(), mined.float(), p=2
             )
@@ -689,6 +917,22 @@ def separate_negative_triplet_loss(
         raise ValueError("negative-loss weights cannot be negative")
     if skilled_weight == 0 and random_weight == 0:
         raise ValueError("at least one negative-loss weight must be positive")
+    if hard_negative_bank is not None:
+        for category, candidates_by_signer in (
+            ("skilled", hard_negative_bank.skilled_by_signer),
+            ("random", hard_negative_bank.random_by_signer),
+        ):
+            for signer, candidates in candidates_by_signer.items():
+                if candidates.ndim != 2 or candidates.shape[1] != embeddings.shape[1]:
+                    raise ValueError(
+                        f"{category} hard-negative embeddings for signer {signer} "
+                        f"must have shape (N, {embeddings.shape[1]})"
+                    )
+                if not torch.isfinite(candidates).all().item():
+                    raise ValueError(
+                        f"{category} hard-negative embeddings for signer {signer} "
+                        "must be finite"
+                    )
 
     distances = torch.cdist(embeddings.float(), embeddings.float(), p=2)
     same_signer = signer_ids[:, None].eq(signer_ids[None, :])
@@ -704,25 +948,6 @@ def separate_negative_triplet_loss(
     positive_mask = positives[anchors]
     if torch.any(positive_mask.sum(dim=1) == 0):
         raise ValueError("each genuine anchor needs another genuine sample from its signer")
-    anchor_signers = {int(value) for value in torch.unique(signer_ids[anchors]).tolist()}
-    has_skilled_bank = hard_negative_bank is not None and any(
-        signer in hard_negative_bank.skilled_by_signer
-        and hard_negative_bank.skilled_by_signer[signer].numel() > 0
-        for signer in anchor_signers
-    )
-    has_random_bank = hard_negative_bank is not None and any(
-        signer in hard_negative_bank.random_by_signer
-        and hard_negative_bank.random_by_signer[signer].numel() > 0
-        for signer in anchor_signers
-    )
-    if (
-        not torch.any(skilled_negatives[anchors])
-        and not torch.any(random_negatives[anchors])
-        and not has_skilled_bank
-        and not has_random_bank
-    ):
-        raise ValueError("each genuine anchor batch needs skilled or random negatives")
-
     anchor_distances = distances[anchors]
     positive_distances = anchor_distances.masked_fill(
         ~positive_mask, float("-inf")
@@ -774,15 +999,19 @@ def separate_negative_triplet_loss(
     )
 
     weighted_losses: list[Tensor] = []
-    if skilled_weight and skilled_anchor_count.item() > 0:
+    has_skilled_candidates = skilled_anchor_count.item() > 0
+    has_random_candidates = random_anchor_count.item() > 0
+    if not has_skilled_candidates and not has_random_candidates:
+        raise ValueError("batch needs skilled or random negatives; none are available")
+    if skilled_weight and has_skilled_candidates:
         weighted_losses.append(skilled_loss * skilled_weight)
-    if random_weight and random_anchor_count.item() > 0:
+    if random_weight and has_random_candidates:
         weighted_losses.append(random_loss * random_weight)
-    total_loss = (
-        torch.stack(weighted_losses).sum()
-        if weighted_losses
-        else embeddings.sum() * 0.0
-    )
+    if not weighted_losses:
+        raise ValueError(
+            "configured negative-loss weights disable all available negative categories"
+        )
+    total_loss = torch.stack(weighted_losses).sum()
 
     category_means = [
         value
@@ -871,8 +1100,9 @@ def build_hard_negative_bank(
     For each target signer, skilled candidates are that signer's forgeries closest
     to its genuine centroid. Random candidates are genuine images from other
     signers closest to that centroid. The bank contains detached embeddings; current
-    batch anchors still receive gradients when they are compared with these cached
-    candidates.
+    batch anchors still receive
+    gradients when compared with cached candidates. Bank embeddings are stale between
+    refreshes and are never recomputed during an epoch.
     """
     if top_k < 1:
         raise ValueError("top_k must be positive")
@@ -895,20 +1125,47 @@ def build_hard_negative_bank(
         raise ValueError("training embeddings must have non-zero norms")
     unit_vectors = vectors / norms
 
-    missing_signers = sorted(
-        {record.signer_id for record in records}.difference(signer_to_index)
-    )
+    genuine_signers = {record.signer_id for record in records if not record.is_forgery}
+    if not genuine_signers or "" in genuine_signers:
+        raise ValueError("hard-negative mining requires genuine records with signer IDs")
+    missing_signers = sorted(genuine_signers.difference(signer_to_index))
     if missing_signers:
         raise ValueError(f"signer_to_index is missing training signers: {missing_signers[:5]}")
 
-    signer_indices = np.asarray(
-        [signer_to_index[record.signer_id] for record in records],
-        dtype=np.int64,
-    )
     genuine = np.asarray([not record.is_forgery for record in records], dtype=bool)
-    forgery = ~genuine
-    signer_names = sorted({record.signer_id for record in records})
+    forgery = np.asarray(
+        [
+            record.is_forgery
+            and record.target_mapping_status.strip().lower() == "verified"
+            and bool(record.target_signer_id.strip())
+            and (
+                not record.signer_id
+                or record.signer_id == record.target_signer_id.strip()
+            )
+            and record.target_signer_id.strip() in genuine_signers
+            for record in records
+        ],
+        dtype=bool,
+    )
+    excluded_forgery_count = sum(
+        record.is_forgery for record, keep in zip(records, forgery) if not keep
+    )
+    if excluded_forgery_count:
+        warnings.warn(
+            f"hard-negative bank excluded {excluded_forgery_count} forged records "
+            "without a valid verified target mapping",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    signer_names = sorted(genuine_signers)
     signer_values = [signer_to_index[signer] for signer in signer_names]
+    signer_indices = np.full(len(records), -1, dtype=np.int64)
+    for index, record in enumerate(records):
+        if genuine[index]:
+            signer_indices[index] = signer_to_index[record.signer_id]
+        elif forgery[index]:
+            signer_indices[index] = signer_to_index[record.target_signer_id.strip()]
+
     centroids: list[np.ndarray] = []
     for signer, signer_value in zip(signer_names, signer_values):
         member_mask = (signer_indices == signer_value) & genuine
