@@ -1139,6 +1139,22 @@ class SiameseModelTests(unittest.TestCase):
         self.assertAlmostEqual(embedding.norm(dim=1).item(), 1.0, places=5)
         self.assertEqual(model.projection[0].in_features, 768 * 5)
 
+    def test_spatial_pyramid_supports_deterministic_backward(self) -> None:
+        torch.use_deterministic_algorithms(True)
+        try:
+            model = SiameseSignatureModel(
+                pretrained=False,
+                pooling_mode="spatial-pyramid",
+            )
+            model.train()
+            images = torch.randn(2, 3, 256, 512, requires_grad=True)
+            embedding = model(images)
+            embedding.sum().backward()
+            self.assertIsNotNone(images.grad)
+            self.assertIsNotNone(model.projection[0].weight.grad)
+        finally:
+            torch.use_deterministic_algorithms(False)
+
     def test_projection_head_uses_layernorm_not_batchnorm(self) -> None:
         kinds = [type(layer) for layer in self.model.projection]
         self.assertEqual(

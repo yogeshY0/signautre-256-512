@@ -706,12 +706,30 @@ class SiameseSignatureModel(nn.Module):
             features = self.backbone(images)
         else:
             feature_map = self.backbone.forward_features(images)
-            pooled = [
-                F.adaptive_avg_pool2d(feature_map, output_size=(1, 1)),
-                F.adaptive_avg_pool2d(feature_map, output_size=(2, 2)),
-            ]
+            height, width = feature_map.shape[-2:]
+            if height == 1:
+                row_top = row_bottom = feature_map
+            else:
+                top_height = height // 2
+                row_top = feature_map[:, :, :top_height, :]
+                row_bottom = feature_map[:, :, top_height:, :]
+            if width == 1:
+                coarse_cells = [
+                    row_top.mean(dim=(2, 3)),
+                    row_top.mean(dim=(2, 3)),
+                    row_bottom.mean(dim=(2, 3)),
+                    row_bottom.mean(dim=(2, 3)),
+                ]
+            else:
+                left_width = width // 2
+                coarse_cells = [
+                    row_top[:, :, :, :left_width].mean(dim=(2, 3)),
+                    row_top[:, :, :, left_width:].mean(dim=(2, 3)),
+                    row_bottom[:, :, :, :left_width].mean(dim=(2, 3)),
+                    row_bottom[:, :, :, left_width:].mean(dim=(2, 3)),
+                ]
             features = torch.cat(
-                [level.flatten(start_dim=1) for level in pooled],
+                [feature_map.mean(dim=(2, 3)), torch.cat(coarse_cells, dim=1)],
                 dim=1,
             )
         return F.normalize(self.projection(features), p=2, dim=1)
