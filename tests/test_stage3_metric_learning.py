@@ -26,12 +26,28 @@ from training.stage3_metric_learning import (
     SignatureDataset,
     SignatureRecord,
     build_hard_negative_bank,
+    checkpoint_pooling_mode,
     load_manifest,
     read_split,
     separate_negative_triplet_loss,
     triplet_loss,
     validate_checkpoint_image_size,
 )
+
+
+class CheckpointPoolingModeTests(unittest.TestCase):
+    def test_legacy_checkpoint_defaults_to_global_pooling(self) -> None:
+        self.assertEqual(checkpoint_pooling_mode({}), "global")
+
+    def test_spatial_pyramid_mode_is_read_from_checkpoint(self) -> None:
+        self.assertEqual(
+            checkpoint_pooling_mode({"pooling_mode": "spatial-pyramid"}),
+            "spatial-pyramid",
+        )
+
+    def test_unknown_checkpoint_pooling_mode_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported checkpoint pooling mode"):
+            checkpoint_pooling_mode({"pooling_mode": "unknown"})
 
 
 class CheckpointImageSizeTests(unittest.TestCase):
@@ -1109,6 +1125,19 @@ class SiameseModelTests(unittest.TestCase):
         embedding = self.model(torch.randn(1, 3, 192, 384))
         self.assertEqual(tuple(embedding.shape), (1, 512))
         self.assertAlmostEqual(embedding.norm(dim=1).item(), 1.0, places=5)
+
+    def test_spatial_pyramid_embeddings_are_unit_norm(self) -> None:
+        model = SiameseSignatureModel(
+            pretrained=False,
+            pooling_mode="spatial-pyramid",
+        )
+        model.eval()
+        with torch.inference_mode():
+            embedding = model(torch.randn(1, 3, 192, 384))
+
+        self.assertEqual(tuple(embedding.shape), (1, 512))
+        self.assertAlmostEqual(embedding.norm(dim=1).item(), 1.0, places=5)
+        self.assertEqual(model.projection[0].in_features, 768 * 5)
 
     def test_projection_head_uses_layernorm_not_batchnorm(self) -> None:
         kinds = [type(layer) for layer in self.model.projection]

@@ -14,15 +14,16 @@ from preprocessing.signature_preprocessing import to_model_input
 from preprocessing.signature_preprocess import preprocess_image
 from training.stage3_metric_learning import (
     SiameseSignatureModel,
+    checkpoint_pooling_mode,
     validate_checkpoint_image_size,
 )
 
 IMAGE_HEIGHT = 256
 IMAGE_WIDTH = 512
-DEMO_THRESHOLD = 0.8281927599987873
+DEMO_THRESHOLD = 0.8419377115853733
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CHECKPOINT = os.environ.get(
-    "SIGNATURE_CHECKPOINT", str(PROJECT_ROOT / "best_model.pt")
+    "SIGNATURE_CHECKPOINT", str(PROJECT_ROOT / "best_model2.pt")
 )
 
 
@@ -54,6 +55,7 @@ def load_model(
     model = SiameseSignatureModel(
         pretrained=False,
         embedding_dim=int(checkpoint["embedding_dim"]),
+        pooling_mode=checkpoint_pooling_mode(checkpoint),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
@@ -83,6 +85,50 @@ def prepare_image(
     return gray, to_model_input(gray), metadata
 
 
+def quality_reasons(metadata: dict[str, object]) -> list[str]:
+    warning_details = {
+        "low contrast": "Low contrast: use a clearer, evenly lit image.",
+        "low laplacian variance": "Possible blur: retake the image in focus.",
+    }
+    warnings = metadata.get("warnings", [])
+    if isinstance(warnings, (list, tuple)):
+        reasons = [
+            warning_details.get(str(warning), str(warning))
+            for warning in warnings
+        ]
+    else:
+        reasons = []
+
+    if metadata.get("crop_clipped"):
+        reasons.append(
+            "Ink touches an image edge; check that the full signature is captured."
+        )
+    if metadata.get("artifact_uncertain"):
+        reasons.append(
+            "Possible non-signature marks were detected and preserved for review."
+        )
+    if not reasons:
+        reasons.append("The preprocessing quality checks marked this image for review.")
+    return list(dict.fromkeys(reasons))
+
+
+def show_quality_status(
+    container,
+    label: str,
+    metadata: dict[str, object],
+) -> None:
+    status = metadata.get("quality_status")
+    if status == "flagged":
+        container.warning(
+            f"{label} is flagged for quality review. This is not a rejection; "
+            "the model still scored the image."
+        )
+        for reason in quality_reasons(metadata):
+            container.caption(f"Quality check: {reason}")
+    elif status and status != "ok":
+        container.warning(f"{label} quality status: {status}")
+
+
 def main() -> None:
     st.set_page_config(page_title="Offline Signature Verification", layout="wide")
     st.title("Offline Signature Verification")
@@ -101,8 +147,9 @@ def main() -> None:
         step=0.001,
         format="%.4f",
         help=(
-            "The default was measured using two enrolled references. One-reference "
-            "comparisons need a separate validation calibration."
+            "The default is the validation-EER threshold for two references. "
+            "One-reference comparisons need a separate validation calibration; "
+            "this demo threshold is not production-calibrated."
         ),
     )
     binary_preprocessing = st.sidebar.checkbox(
@@ -167,14 +214,11 @@ def main() -> None:
             caption=f"Reference {index + 1} after preprocessing",
             clamp=True,
         )
-        status = prepared[2].get("quality_status")
-        if status and status != "ok":
-            reference_column.warning(f"Reference {index + 1} quality: {status}")
-        warnings = prepared[2].get("warnings")
-        if warnings:
-            reference_column.caption(
-                f"Reference {index + 1} warnings: " + ", ".join(map(str, warnings))
-            )
+        show_quality_status(
+            reference_column,
+            f"Reference {index + 1}",
+            prepared[2],
+        )
 
     query_prepared = inputs[-1]
     test_column.image(query.getvalue(), caption=f"Test image: {query.name}")
@@ -183,12 +227,7 @@ def main() -> None:
         caption="Test after preprocessing",
         clamp=True,
     )
-    status = query_prepared[2].get("quality_status")
-    if status and status != "ok":
-        test_column.warning(f"Test image quality: {status}")
-    warnings = query_prepared[2].get("warnings")
-    if warnings:
-        test_column.caption("Test image warnings: " + ", ".join(map(str, warnings)))
+    show_quality_status(test_column, "Test image", query_prepared[2])
 
     try:
         checkpoint = Path(checkpoint_path).expanduser()

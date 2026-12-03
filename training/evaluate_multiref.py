@@ -23,6 +23,7 @@ from training.protocol import reference_draw_seed
 from training.stage3_metric_learning import (
     SignatureRecord,
     SiameseSignatureModel,
+    checkpoint_pooling_mode,
     embed_records,
     read_split,
     source_group,
@@ -128,6 +129,55 @@ def _concatenate_scores(
     arrays = [_selected_scores(draw, kind, dataset) for draw in draws]
     nonempty = [array for array in arrays if array.size]
     return np.concatenate(nonempty) if nonempty else np.asarray([], dtype=np.float64)
+
+
+def _combined_negative_scores(draws: Sequence[ScoredDraw]) -> np.ndarray:
+    return np.concatenate(
+        (
+            _concatenate_scores(draws, "skilled"),
+            _concatenate_scores(draws, "random"),
+        )
+    )
+
+
+def _combined_metrics_for_scores(
+    genuine: np.ndarray,
+    negatives: np.ndarray,
+    validation_eer_threshold: float,
+) -> dict[str, float | int]:
+    split_eer_threshold, split_eer = eer_threshold(genuine, negatives)
+    far_at_eer, frr_at_eer = rates_at_threshold(genuine, negatives, split_eer_threshold)
+    far_at_validation_threshold, frr_at_validation_threshold = rates_at_threshold(
+        genuine, negatives, validation_eer_threshold
+    )
+    return {
+        "eer": split_eer,
+        "eer_threshold": split_eer_threshold,
+        "far_at_eer_threshold": far_at_eer,
+        "frr_at_eer_threshold": frr_at_eer,
+        "validation_eer_threshold": validation_eer_threshold,
+        "far_at_validation_eer_threshold": far_at_validation_threshold,
+        "frr_at_validation_eer_threshold": frr_at_validation_threshold,
+        "genuine_queries": int(genuine.size),
+        "negative_comparisons": int(negatives.size),
+    }
+
+
+def _calibrate_combined_eer_threshold(
+    validation_draws: Sequence[ScoredDraw],
+) -> tuple[float, dict[str, float | int]]:
+    genuine = _concatenate_scores(validation_draws, "genuine")
+    negatives = _combined_negative_scores(validation_draws)
+    threshold, validation_eer = eer_threshold(genuine, negatives)
+    far, frr = rates_at_threshold(genuine, negatives, threshold)
+    return threshold, {
+        "threshold": threshold,
+        "eer": validation_eer,
+        "far": far,
+        "frr": frr,
+        "genuine_queries": int(genuine.size),
+        "negative_comparisons": int(negatives.size),
+    }
 
 
 def _mean_spread(values: Sequence[float]) -> dict[str, float | int]:
@@ -281,6 +331,9 @@ def evaluate_splits(
             "threshold_calibration": (
                 "validation only; maximum of skilled- and random-FAR thresholds"
             ),
+            "combined_eer_threshold_calibration": (
+                "validation only; EER threshold from pooled genuine and all negative scores"
+            ),
             "target_far": target_far,
             "target_frr": target_frr,
         },
@@ -314,8 +367,22 @@ def evaluate_splits(
         threshold, calibration = _calibrate_threshold(
             draws_by_split["val"], target_far
         )
+        combined_eer_threshold, combined_eer_calibration = (
+            _calibrate_combined_eer_threshold(draws_by_split["val"])
+        )
         val_report = _split_report(draws_by_split["val"], threshold, dataset_names)
         test_report = _split_report(draws_by_split["test"], threshold, dataset_names)
+        for split, split_report in (
+            ("val", val_report),
+            ("test", test_report),
+        ):
+            genuine = _concatenate_scores(draws_by_split[split], "genuine")
+            negatives = _combined_negative_scores(draws_by_split[split])
+            split_report["pooled"]["combined"] = _combined_metrics_for_scores(
+                genuine,
+                negatives,
+                combined_eer_threshold,
+            )
         test_aggregate = test_report["pooled"]["aggregated_draw_scores"]
         assert isinstance(test_aggregate, dict)
         test_aggregate["targets_met"] = {
@@ -338,6 +405,7 @@ def evaluate_splits(
                 for split in ("val", "test")
             },
             "threshold_calibration": calibration,
+            "combined_eer_threshold_calibration": combined_eer_calibration,
             "validation": val_report,
             "test": test_report,
         }
@@ -400,6 +468,7 @@ def main() -> None:
     model = SiameseSignatureModel(
         pretrained=False,
         embedding_dim=checkpoint["embedding_dim"],
+        pooling_mode=checkpoint_pooling_mode(checkpoint),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     device = _device(args.device)

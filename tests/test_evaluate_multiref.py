@@ -5,7 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
-from training.evaluate_multiref import evaluate_splits, score_reference_draw
+from training.evaluate_multiref import (
+    _combined_metrics_for_scores,
+    evaluate_splits,
+    score_reference_draw,
+)
 from training.stage3_metric_learning import SignatureRecord
 
 
@@ -89,6 +93,21 @@ class RandomEnrollmentTests(unittest.TestCase):
 
 
 class RepeatedEvaluationTests(unittest.TestCase):
+    def test_combined_metrics_report_eer_and_validation_threshold_rates(self) -> None:
+        metrics = _combined_metrics_for_scores(
+            np.asarray([0.8, 0.65, 0.5]),
+            np.asarray([0.7, 0.6, 0.4]),
+            validation_eer_threshold=0.6,
+        )
+
+        self.assertAlmostEqual(metrics["eer"], 1 / 3)
+        self.assertEqual(metrics["eer_threshold"], 0.65)
+        self.assertAlmostEqual(metrics["far_at_eer_threshold"], 1 / 3)
+        self.assertAlmostEqual(metrics["frr_at_eer_threshold"], 1 / 3)
+        self.assertEqual(metrics["validation_eer_threshold"], 0.6)
+        self.assertAlmostEqual(metrics["far_at_validation_eer_threshold"], 2 / 3)
+        self.assertAlmostEqual(metrics["frr_at_validation_eer_threshold"], 1 / 3)
+
     def test_reports_skilled_and_random_metrics_by_dataset_and_pooled(self) -> None:
         records = _records()
         validation_embeddings = _embeddings(len(records), 4)
@@ -108,6 +127,7 @@ class RepeatedEvaluationTests(unittest.TestCase):
         by_count = report["by_reference_count"]
         self.assertEqual(set(by_count), {"1", "2"})
         for result in by_count.values():
+            self.assertIn("combined_eer_threshold_calibration", result)
             self.assertEqual(
                 set(result["validation"]["per_dataset"]),
                 {"BHSig260", "CEDAR"},
@@ -119,6 +139,15 @@ class RepeatedEvaluationTests(unittest.TestCase):
             for split in ("validation", "test"):
                 self.assertIn("eer_skilled", result[split]["pooled"])
                 self.assertIn("eer_random", result[split]["pooled"])
+                self.assertIn("combined", result[split]["pooled"])
+                self.assertIn(
+                    "far_at_validation_eer_threshold",
+                    result[split]["pooled"]["combined"],
+                )
+                self.assertIn(
+                    "frr_at_validation_eer_threshold",
+                    result[split]["pooled"]["combined"],
+                )
                 for dataset_metrics in result[split]["per_dataset"].values():
                     self.assertIn("eer_skilled", dataset_metrics)
                     self.assertIn("eer_random", dataset_metrics)
@@ -152,6 +181,13 @@ class RepeatedEvaluationTests(unittest.TestCase):
         first_threshold = first["by_reference_count"]["1"]["threshold_calibration"]["threshold"]
         second_threshold = second["by_reference_count"]["1"]["threshold_calibration"]["threshold"]
         self.assertEqual(first_threshold, second_threshold)
+        first_eer_threshold = first["by_reference_count"]["1"][
+            "combined_eer_threshold_calibration"
+        ]["threshold"]
+        second_eer_threshold = second["by_reference_count"]["1"][
+            "combined_eer_threshold_calibration"
+        ]["threshold"]
+        self.assertEqual(first_eer_threshold, second_eer_threshold)
 
     def test_rejects_writers_without_a_genuine_query_sample(self) -> None:
         records = _records()

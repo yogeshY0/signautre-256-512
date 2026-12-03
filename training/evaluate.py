@@ -75,6 +75,7 @@ from scoring.metrics import (
 from scoring.reference_selection import MODES
 from training.stage3_metric_learning import (
     SiameseSignatureModel,
+    checkpoint_pooling_mode,
     embed_records,
     read_split,
     source_group,
@@ -836,7 +837,9 @@ def main() -> None:
         checkpoint_path=args.checkpoint,
     )
     model = SiameseSignatureModel(
-        pretrained=False, embedding_dim=checkpoint["embedding_dim"]
+        pretrained=False,
+        embedding_dim=checkpoint["embedding_dim"],
+        pooling_mode=checkpoint_pooling_mode(checkpoint),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(args.device)

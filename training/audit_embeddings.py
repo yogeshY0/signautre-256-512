@@ -54,6 +54,7 @@ from scoring.metrics import eer_threshold, rates_at_threshold, threshold_at_far 
 from training.stage3_metric_learning import (  # noqa: E402
     SignatureRecord,
     SiameseSignatureModel,
+    checkpoint_pooling_mode,
     embed_records,
     read_split,
     validate_checkpoint_image_size,
@@ -375,7 +376,9 @@ def main() -> None:
         checkpoint_path=checkpoint_path,
     )
     model = SiameseSignatureModel(
-        pretrained=False, embedding_dim=checkpoint["embedding_dim"]
+        pretrained=False,
+        embedding_dim=checkpoint["embedding_dim"],
+        pooling_mode=checkpoint_pooling_mode(checkpoint),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(args.device)

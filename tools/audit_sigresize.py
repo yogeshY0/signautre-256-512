@@ -45,6 +45,7 @@ from scoring.reference_selection import select_reference_indices
 from training.stage3_metric_learning import (
     SignatureRecord,
     SiameseSignatureModel,
+    checkpoint_pooling_mode,
     embed_records,
     read_split,
     validate_checkpoint_image_size,
@@ -448,6 +449,7 @@ def _load_checkpoint(path: Path, device: torch.device) -> tuple[dict[str, Any], 
     model = SiameseSignatureModel(
         pretrained=False,
         embedding_dim=int(checkpoint["embedding_dim"]),
+        pooling_mode=checkpoint_pooling_mode(checkpoint),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device)

@@ -85,6 +85,26 @@ class NegativeLossConfigTests(unittest.TestCase):
         self.assertEqual(config["warmup_mining"], "semi-hard")
         self.assertEqual(config["fine_tune_mining"], "batch-hard")
 
+    def test_spatial_pyramid_settings_are_saved(self) -> None:
+        with mock.patch(
+            "sys.argv",
+            [
+                "train_siamese",
+                "--manifest",
+                "manifest.csv",
+                "--pooling-mode",
+                "spatial-pyramid",
+                "--init-backbone-checkpoint",
+                "best_model2.pt",
+            ],
+        ):
+            args = train_siamese._parse_args()
+
+        config = train_siamese._training_config(args)
+        self.assertEqual(args.pooling_mode, "spatial-pyramid")
+        self.assertEqual(config["pooling_mode"], "spatial-pyramid")
+        self.assertEqual(config["init_backbone_checkpoint"], "best_model2.pt")
+
     def test_reference_repeat_settings_are_saved(self) -> None:
         with mock.patch(
             "sys.argv",
@@ -116,6 +136,28 @@ class NegativeLossConfigTests(unittest.TestCase):
         self.assertIn("train_siamese --manifest manifest.csv --seed 17", metadata["command"])
         self.assertEqual(metadata["resolved_args"]["manifest"], "manifest.csv")
         self.assertEqual(metadata["resolved_args"]["seed"], 17)
+
+    def test_backbone_initialization_loads_only_matching_backbone_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            checkpoint_path = Path(temporary_directory) / "checkpoint.pt"
+            torch.save(
+                {
+                    "model_state_dict": {
+                        "backbone.stem.weight": torch.ones(1),
+                        "projection.0.weight": torch.zeros(1),
+                    }
+                },
+                checkpoint_path,
+            )
+            backbone = mock.Mock()
+            model = mock.Mock(backbone=backbone)
+
+            train_siamese._initialize_backbone(model, checkpoint_path)
+
+        backbone.load_state_dict.assert_called_once()
+        loaded_state = backbone.load_state_dict.call_args.args[0]
+        self.assertEqual(list(loaded_state), ["stem.weight"])
+        self.assertTrue(torch.equal(loaded_state["stem.weight"], torch.ones(1)))
 
     def test_mining_start_must_leave_an_epoch_to_use_the_bank(self) -> None:
         with mock.patch(

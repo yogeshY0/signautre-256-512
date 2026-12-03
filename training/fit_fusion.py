@@ -18,6 +18,7 @@ signer-grouped folds, so the stored threshold is not the optimistic in-sample on
 Usage:
     python -m training.fit_fusion --checkpoint checkpoints/cedar_v1/best_model.pt \\
         --manifest data/processed/manifest.csv --already-preprocessed \\
+        --image_height 256 --image_width 512 \\
         --output checkpoints/fusion/fusion.json
 """
 
@@ -51,6 +52,7 @@ from scoring.handcrafted_features import (
 from scoring.metrics import eer_threshold
 from training.stage3_metric_learning import (
     SiameseSignatureModel,
+    checkpoint_pooling_mode,
     embed_records,
     read_split,
     validate_checkpoint_image_size,
@@ -136,8 +138,8 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--image-root", type=Path)
     parser.add_argument("--already-preprocessed", action="store_true")
-    parser.add_argument("--image_height", type=int, default=192)
-    parser.add_argument("--image_width", type=int, default=384)
+    parser.add_argument("--image_height", type=int, default=256)
+    parser.add_argument("--image_width", type=int, default=512)
     parser.add_argument("--references", type=int, default=3)
     parser.add_argument(
         "--reference-selection",
@@ -183,7 +185,9 @@ def main() -> None:
         checkpoint_path=args.checkpoint,
     )
     model = SiameseSignatureModel(
-        pretrained=False, embedding_dim=checkpoint["embedding_dim"]
+        pretrained=False,
+        embedding_dim=checkpoint["embedding_dim"],
+        pooling_mode=checkpoint_pooling_mode(checkpoint),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(args.device)

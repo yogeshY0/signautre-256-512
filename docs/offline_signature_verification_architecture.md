@@ -101,7 +101,9 @@ Notes:
 - The image is not binarized. The crop threshold is used only to find the signature bounds; grayscale values are kept through resizing so pressure and ink-flow differences remain available.
 - Illumination flattening uses a morphological background estimate. If real scans show difficult uneven illumination, an adaptive grayscale correction is an alternative to evaluate.
 - Tight cropping discards the absolute position and size of the signature within the box. Relative proportions (aspect ratio) are kept by the uniform scaling. If absolute size is found to be informative, compare against a variant that skips the ink crop in the ablation study (Section 5.4).
-- `convnext_tiny` is fully convolutional with global average pooling, so non-square inputs need no architectural change.
+- `convnext_tiny` is fully convolutional. The baseline uses global average pooling; the
+  optional Stage 3 spatial-pyramid variant concatenates global and 2x2 pooled features
+  to preserve coarse layout on non-square inputs.
 - The canvas size is a hyperparameter. Compare `224 × 224`, `384 × 192`, and a larger option such as `512 × 256` in the ablation study (Section 5), because the best size depends on the scan DPI and the stroke thickness after cropping.
 - Use the identical step at training and inference time. Any difference in threshold method, padding value, or interpolation is a train/serve skew. Apply augmentation before this step (Section 4).
 

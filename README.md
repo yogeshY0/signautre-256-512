@@ -85,6 +85,8 @@ Signature-Verification/
    two backbone stages are unfrozen and training continues with batch-hard mining.
    Batches are signer-balanced (`P` signers, `K` genuine signatures each, plus up to `F`
    skilled forgeries of that signer). Skilled forgeries are only ever used as *negatives*.
+   Global average pooling is the default; the optional `spatial-pyramid` mode combines
+   global features with a coarse 2x2 spatial grid before projection.
 3. **Score (stage 4).** At inference, the cheque signature and the stored references are
    embedded and compared by cosine similarity. `SiameseSignatureModel.compare` returns
    these pairwise similarities. Multiple references are aggregated (for example, averaged).
@@ -213,13 +215,16 @@ warm-up and fine-tune losses are comparable) and written to `checkpoints/stage3/
 ### Try a trained checkpoint in Streamlit
 
 The demo loads a trained checkpoint; it does not train or fine-tune the model.
-Download `best_model.pt` from the Kaggle output or extract it from the run's
-`artifacts_ref2_seeds.tar.gz`, then launch:
+Place `best_model2.pt` in the repository root, then launch:
 
 ```bash
-SIGNATURE_CHECKPOINT=/path/to/ckpt_seed42/best_model.pt \
-  streamlit run streamlit_app.py
+streamlit run streamlit_app.py
 ```
+
+The app defaults to the seed-42 Model 2 checkpoint and its two-reference
+validation-EER threshold (0.84194). To use a checkpoint at another path, set
+`SIGNATURE_CHECKPOINT=/path/to/checkpoint.pt` before launching. The threshold is a
+demo operating point, not production calibration.
 
 Upload one or two cropped genuine references and one cropped test signature (not full
 cheque images). Use the reference uploader's `+` control to add a second file without
@@ -227,9 +232,10 @@ replacing the first. The model averages the query's cosine similarity to the upl
 references. Raw images are preprocessed with production-v2 by default. Binary
 black/white preprocessing is an experimental option and is off by default because the
 model was trained on grayscale inputs. The displayed score is a linear display of
-cosine similarity, not a probability. The default threshold was derived using two
-references; one-reference use needs separate validation calibration, and neither
-threshold should be treated as production-calibrated.
+cosine similarity, not a probability. One-reference use needs separate validation
+calibration, and the demo threshold should not be treated as production-calibrated.
+If preprocessing flags an image, the app explains the quality checks that triggered
+the warning; a flag is not a rejection and does not prevent scoring.
 
 Run the focused checks with:
 

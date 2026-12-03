@@ -24,6 +24,7 @@ from preprocessing.signature_preprocessing import (
 from training.augment import SignatureAugment
 
 MiningMode = Literal["semi-hard", "batch-hard"]
+PoolingMode = Literal["global", "spatial-pyramid"]
 
 
 @dataclass(frozen=True)
@@ -354,6 +355,16 @@ def validate_checkpoint_image_size(
         )
 
 
+def checkpoint_pooling_mode(checkpoint: Mapping[str, object]) -> PoolingMode:
+    """Return a validated pooling mode, defaulting legacy checkpoints to global."""
+    mode = checkpoint.get("pooling_mode", "global")
+    if mode == "global":
+        return "global"
+    if mode == "spatial-pyramid":
+        return "spatial-pyramid"
+    raise ValueError(f"unsupported checkpoint pooling mode: {mode!r}")
+
+
 def read_split(
     manifest: str | Path,
     root: str | Path,
@@ -657,19 +668,30 @@ class SiameseSignatureModel(nn.Module):
 
     ConvNeXt extracts visual features. The projection head maps them to the
     embedding space, and L2 normalization makes cosine and Euclidean distances
-    useful for comparing signatures.
+    useful for comparing signatures. Spatial-pyramid pooling preserves coarse
+    feature-map layout alongside the global representation.
     """
 
-    def __init__(self, *, pretrained: bool = True, embedding_dim: int = 512) -> None:
+    def __init__(
+        self,
+        *,
+        pretrained: bool = True,
+        embedding_dim: int = 512,
+        pooling_mode: PoolingMode = "global",
+    ) -> None:
         super().__init__()
+        if pooling_mode not in {"global", "spatial-pyramid"}:
+            raise ValueError(f"unsupported pooling mode: {pooling_mode}")
+        self.pooling_mode = pooling_mode
         self.backbone = timm.create_model(
             "convnext_tiny",
             pretrained=pretrained,
             num_classes=0,
-            global_pool="avg",
+            global_pool="avg" if pooling_mode == "global" else "",
         )
+        pooled_feature_count = 1 if pooling_mode == "global" else 5
         self.projection = nn.Sequential(
-            nn.Linear(self.backbone.num_features, 512),
+            nn.Linear(self.backbone.num_features * pooled_feature_count, 512),
             # LayerNorm acts per sample, independent of PK batch composition.
             nn.LayerNorm(512),
             nn.ReLU(inplace=True),
@@ -680,7 +702,19 @@ class SiameseSignatureModel(nn.Module):
 
     def forward(self, images: Tensor) -> Tensor:
         """Encode a batch and return one unit-length embedding per image."""
-        return F.normalize(self.projection(self.backbone(images)), p=2, dim=1)
+        if self.pooling_mode == "global":
+            features = self.backbone(images)
+        else:
+            feature_map = self.backbone.forward_features(images)
+            pooled = [
+                F.adaptive_avg_pool2d(feature_map, output_size=(1, 1)),
+                F.adaptive_avg_pool2d(feature_map, output_size=(2, 2)),
+            ]
+            features = torch.cat(
+                [level.flatten(start_dim=1) for level in pooled],
+                dim=1,
+            )
+        return F.normalize(self.projection(features), p=2, dim=1)
 
     def compare(self, reference: Tensor, query: Tensor) -> Tensor:
         """Return pairwise cosine similarities; these are not calibrated probabilities."""

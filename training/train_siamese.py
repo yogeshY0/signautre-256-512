@@ -535,6 +535,17 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--image_height", type=int, default=256)
     parser.add_argument("--image_width", type=int, default=512)
+    parser.add_argument(
+        "--pooling-mode",
+        choices=("global", "spatial-pyramid"),
+        default="global",
+        help="Embedding pooling; spatial-pyramid adds coarse 2x2 feature layout",
+    )
+    parser.add_argument(
+        "--init-backbone-checkpoint",
+        type=Path,
+        help="Initialize ConvNeXt backbone weights from a Stage 3 checkpoint",
+    )
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--phase1-epochs", type=int, default=5)
     parser.add_argument("--phase2-epochs", type=int, default=40)
@@ -604,16 +615,16 @@ def _parse_args() -> argparse.Namespace:
         help="Genuine references per signer used by the validation EER",
     )
     parser.add_argument(
-        "--reference-selection",
-        choices=MODES,
-        default="medoid",
-        help="How the genuine references are chosen (default: medoid).",
-    )
-    parser.add_argument(
         "--reference-repeats",
         type=int,
         default=1,
         help="Seeded enrollment draws averaged for validation EER checkpoint selection",
+    )
+    parser.add_argument(
+        "--reference-selection",
+        choices=MODES,
+        default="medoid",
+        help="How the genuine references are chosen (default: medoid).",
     )
     parser.add_argument(
         "--eval-batch-size",
@@ -651,6 +662,12 @@ def _training_config(args: argparse.Namespace) -> dict[str, object]:
     """Return training settings persisted with each selected checkpoint."""
     return {
         "negative_loss_mode": args.negative_loss_mode,
+        "pooling_mode": args.pooling_mode,
+        "init_backbone_checkpoint": (
+            str(args.init_backbone_checkpoint)
+            if args.init_backbone_checkpoint is not None
+            else None
+        ),
         "skilled_loss_weight": args.skilled_loss_weight,
         "random_loss_weight": args.random_loss_weight,
         "select_by": args.select_by,
@@ -687,6 +704,28 @@ def _run_metadata(args: argparse.Namespace) -> dict[str, object]:
         "argv": list(sys.argv),
         "resolved_args": resolved_args,
     }
+
+
+def _initialize_backbone(
+    model: SiameseSignatureModel,
+    checkpoint_path: Path,
+) -> None:
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"backbone checkpoint not found: {checkpoint_path}")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"invalid checkpoint format: {checkpoint_path}")
+    state = checkpoint.get("model_state_dict")
+    if not isinstance(state, dict):
+        raise ValueError(f"checkpoint has no model_state_dict: {checkpoint_path}")
+    backbone_state = {
+        key.removeprefix("backbone."): value
+        for key, value in state.items()
+        if isinstance(key, str) and key.startswith("backbone.")
+    }
+    if not backbone_state:
+        raise ValueError(f"checkpoint has no ConvNeXt backbone weights: {checkpoint_path}")
+    model.backbone.load_state_dict(backbone_state, strict=True)
 
 
 def main() -> None:
@@ -857,7 +896,15 @@ def main() -> None:
     )
 
     print(f"Using device: {device}")
-    model = SiameseSignatureModel(pretrained=not args.no_pretrained).to(device)
+    model = SiameseSignatureModel(
+        pretrained=(
+            not args.no_pretrained and args.init_backbone_checkpoint is None
+        ),
+        pooling_mode=args.pooling_mode,
+    )
+    if args.init_backbone_checkpoint is not None:
+        _initialize_backbone(model, args.init_backbone_checkpoint)
+    model = model.to(device)
     hard_negative_bank: HardNegativeBank | None = None
     last_hard_mining_epoch: int | None = None
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1006,6 +1053,7 @@ def main() -> None:
                     {
                         "model_state_dict": model.state_dict(),
                         "embedding_dim": model.embedding_dim,
+                        "pooling_mode": model.pooling_mode,
                         "selection_metric": args.select_by,
                         "selection_value": best_selection,
                         "best_validation_loss": best_validation_loss,
