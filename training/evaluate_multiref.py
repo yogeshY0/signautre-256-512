@@ -292,6 +292,49 @@ def _split_report(
     return {"pooled": pooled_draw_summary, "per_dataset": per_dataset}
 
 
+def _eer_operating_point(
+    draws: Sequence[ScoredDraw],
+    dataset: str | None = None,
+) -> dict[str, float | int]:
+    """Return skilled, random, and combined EER thresholds plus rates at those thresholds."""
+    genuine = _concatenate_scores(draws, "genuine", dataset)
+    skilled = _concatenate_scores(draws, "skilled", dataset)
+    random = _concatenate_scores(draws, "random", dataset)
+
+    skilled_threshold, skilled_eer = eer_threshold(genuine, skilled)
+    random_threshold, random_eer = eer_threshold(genuine, random)
+    negatives = np.concatenate((skilled, random))
+    combined_threshold, combined_eer = eer_threshold(genuine, negatives)
+
+    skilled_far_at_skilled_eer, skilled_frr = rates_at_threshold(
+        genuine, skilled, skilled_threshold
+    )
+    random_far_at_random_eer, random_frr = rates_at_threshold(
+        genuine, random, random_threshold
+    )
+    combined_far, combined_frr = rates_at_threshold(
+        genuine, negatives, combined_threshold
+    )
+
+    return {
+        "skilled_eer": skilled_eer,
+        "skilled_eer_threshold": skilled_threshold,
+        "skilled_far_at_eer_threshold": skilled_far_at_skilled_eer,
+        "skilled_frr_at_eer_threshold": skilled_frr,
+        "random_eer": random_eer,
+        "random_eer_threshold": random_threshold,
+        "random_far_at_eer_threshold": random_far_at_random_eer,
+        "random_frr_at_eer_threshold": random_frr,
+        "combined_eer": combined_eer,
+        "combined_eer_threshold": combined_threshold,
+        "combined_far_at_eer_threshold": combined_far,
+        "combined_frr_at_eer_threshold": combined_frr,
+        "genuine_queries": int(genuine.size),
+        "skilled_queries": int(skilled.size),
+        "random_impostor_pairs": int(random.size),
+    }
+
+
 def evaluate_splits(
     validation_records: Sequence[SignatureRecord],
     test_records: Sequence[SignatureRecord],
@@ -383,6 +426,19 @@ def evaluate_splits(
                 negatives,
                 combined_eer_threshold,
             )
+            split_report["eer_operating_points"] = {
+                "pooled": _eer_operating_point(
+                    draws_by_split[split],
+                    dataset=None,
+                ),
+                **{
+                    dataset: _eer_operating_point(
+                        draws_by_split[split],
+                        dataset=dataset,
+                    )
+                    for dataset in dataset_names
+                },
+            }
         test_aggregate = test_report["pooled"]["aggregated_draw_scores"]
         assert isinstance(test_aggregate, dict)
         test_aggregate["targets_met"] = {
