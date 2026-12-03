@@ -21,12 +21,29 @@ from scoring.fusion import enroll_and_build_queries, score_queries
 from scoring.metrics import eer_threshold, rates_at_threshold, threshold_at_far
 
 
+def reference_draw_seed(
+    base_seed: int,
+    references: int,
+    repeat: int,
+    *,
+    split: str = "val",
+) -> int:
+    """Derive stable enrollment seeds shared by checkpoint selection and evaluation."""
+    if base_seed < 0 or references < 1 or repeat < 0:
+        raise ValueError("seed and repeat must be non-negative; references must be positive")
+    if split not in {"val", "test"}:
+        raise ValueError(f"unsupported evaluation split for seed derivation: {split!r}")
+    split_offset = 0 if split == "val" else 1_000_000_000
+    return base_seed + split_offset + references * 100_000 + repeat
+
+
 def skilled_eer(
     records: Sequence[object],
     embeddings: np.ndarray,
     references: int,
     *,
     reference_selection: str = "first",
+    seed: int = 0,
     already_preprocessed: bool = True,
     ink: str = "auto",
     image_height: int = 256,
@@ -47,6 +64,7 @@ def skilled_eer(
         records,
         references,
         max_random_queries=0,
+        seed=seed,
         reference_selection=reference_selection,
         embeddings=embeddings,
         already_preprocessed=already_preprocessed,
@@ -70,6 +88,7 @@ def skilled_frr_at_far(
     target_far: float,
     *,
     reference_selection: str = "first",
+    seed: int = 0,
     already_preprocessed: bool = True,
     ink: str = "auto",
     image_height: int = 256,
@@ -80,6 +99,7 @@ def skilled_frr_at_far(
         records,
         references,
         max_random_queries=0,
+        seed=seed,
         reference_selection=reference_selection,
         embeddings=embeddings,
         already_preprocessed=already_preprocessed,

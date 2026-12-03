@@ -494,6 +494,10 @@ def enroll_and_build_queries(
     image_width: int = 512,
 ) -> Enrollment:
     """Enrol references and list queries, skipping undersized signers."""
+    if references < 1:
+        raise ValueError("references must be at least 1")
+    if seed < 0:
+        raise ValueError("seed cannot be negative")
     by_signer = defaultdict(lambda: {"gen": [], "forg": []})
     for index, record in enumerate(records):
         signer_id = str(getattr(record, "signer_id"))
@@ -503,7 +507,9 @@ def enroll_and_build_queries(
     enrollments = {}
     reference_sets = {}
     skipped = []
-    for signer_id, groups in by_signer.items():
+    seed_rng = np.random.default_rng(seed)
+    for signer_id in sorted(by_signer):
+        groups = by_signer[signer_id]
         genuine = groups["gen"]
         if len(genuine) < references:
             skipped.append(signer_id)
@@ -518,6 +524,7 @@ def enroll_and_build_queries(
             ink=ink,
             image_height=image_height,
             image_width=image_width,
+            seed=int(seed_rng.integers(0, np.iinfo(np.uint32).max, dtype=np.uint32)),
         )
         enrollments[signer_id] = selected
         reference_sets[signer_id] = set(selected)

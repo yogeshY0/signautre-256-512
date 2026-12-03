@@ -35,9 +35,22 @@ class MedoidTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires embeddings"):
             select_reference_indices(_records(), [0, 1], 1, mode="medoid")
 
+    def test_random_mode_is_repeatable_and_samples_without_replacement(self):
+        indices = [0, 1, 2, 3]
+        first = select_reference_indices(
+            _records(), indices, 3, mode="random", seed=17
+        )
+        second = select_reference_indices(
+            _records(), indices, 3, mode="random", seed=17
+        )
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 3)
+        self.assertEqual(len(set(first)), 3)
+        self.assertTrue(set(first).issubset(indices))
+
     def test_unknown_mode_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "unknown reference"):
-            select_reference_indices(_records(), [0, 1], 1, mode="random")
+            select_reference_indices(_records(), [0, 1], 1, mode="unknown")
 
 
 class QualityTests(unittest.TestCase):

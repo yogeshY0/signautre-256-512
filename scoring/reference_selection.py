@@ -10,7 +10,7 @@ import numpy as np
 
 from preprocessing.signature_preprocessing import load_preprocessed_image
 
-MODES = ("first", "medoid", "quality")
+MODES = ("first", "medoid", "quality", "random")
 
 
 def _unit_rows(matrix: np.ndarray) -> np.ndarray:
@@ -111,12 +111,20 @@ def select_reference_indices(
     ink="auto",
     image_height=256,
     image_width=512,
+    seed=0,
 ):
     """Select reference indices for one signer."""
     if mode not in MODES:
         raise ValueError(f"unknown reference selection mode: {mode!r}")
     if mode == "first":
         return [int(i) for i in indices[:count]]
+    if mode == "random":
+        if count < 0:
+            raise ValueError("reference count cannot be negative")
+        if count > len(indices):
+            raise ValueError("cannot select more references than available genuine samples")
+        rng = np.random.default_rng(seed)
+        return [int(i) for i in rng.choice(indices, size=count, replace=False)]
     if mode == "medoid":
         if embeddings is None:
             raise ValueError("medoid selection requires embeddings")

@@ -7,6 +7,8 @@ import json
 import math
 import os
 import random
+import shlex
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -19,7 +21,7 @@ from torch.utils.data import DataLoader
 
 from training.augment import SignatureAugment
 from scoring.reference_selection import MODES
-from training.protocol import skilled_eer, skilled_frr_at_far
+from training.protocol import reference_draw_seed, skilled_eer, skilled_frr_at_far
 from training.stage3_metric_learning import (
     HardNegativeBank,
     PKBatchSampler,
@@ -286,6 +288,8 @@ def _validation_skilled_eer(
     batch_size: int,
     workers: int = 0,
     reference_selection: str = "first",
+    reference_repeats: int = 1,
+    seed: int = 0,
     ink: str = "auto",
 ) -> float:
     """Return the skilled-forgery EER on the validation signers.
@@ -308,16 +312,23 @@ def _validation_skilled_eer(
         image_height=image_height,
         image_width=image_width,
     )
-    return skilled_eer(
-        records,
-        embeddings,
-        references,
-        reference_selection=reference_selection,
-        already_preprocessed=already_preprocessed,
-        ink=ink,
-        image_height=image_height,
-        image_width=image_width,
-    )
+    if reference_repeats < 1:
+        raise ValueError("reference_repeats must be at least 1")
+    values = [
+        skilled_eer(
+            records,
+            embeddings,
+            references,
+            reference_selection=reference_selection,
+            seed=reference_draw_seed(seed, references, repeat),
+            already_preprocessed=already_preprocessed,
+            ink=ink,
+            image_height=image_height,
+            image_width=image_width,
+        )
+        for repeat in range(reference_repeats)
+    ]
+    return float(np.mean(values))
 
 
 def _validation_frr_at_far(
@@ -599,6 +610,12 @@ def _parse_args() -> argparse.Namespace:
         help="How the genuine references are chosen (default: medoid).",
     )
     parser.add_argument(
+        "--reference-repeats",
+        type=int,
+        default=1,
+        help="Seeded enrollment draws averaged for validation EER checkpoint selection",
+    )
+    parser.add_argument(
         "--eval-batch-size",
         type=int,
         default=64,
@@ -642,12 +659,33 @@ def _training_config(args: argparse.Namespace) -> dict[str, object]:
         "signers_per_batch": args.signers_per_batch,
         "genuine_per_signer": args.genuine_per_signer,
         "forgeries_per_signer": args.forgeries_per_signer,
+        "references": args.references,
+        "reference_selection": args.reference_selection,
+        "reference_repeats": args.reference_repeats,
+        "reference_draw_seed_policy": (
+            "base_seed + references*100000 + repeat (validation split)"
+        ),
+        "seed": args.seed,
         "warmup_mining": "semi-hard",
         "fine_tune_mining": "batch-hard",
         "hard_negative_mining": args.hard_negative_mining,
         "hard_mining_top_k": args.hard_mining_top_k,
         "hard_mining_refresh_epochs": args.hard_mining_refresh_epochs,
         "hard_mining_start_epoch": args.hard_mining_start_epoch,
+    }
+
+
+def _run_metadata(args: argparse.Namespace) -> dict[str, object]:
+    """Capture the exact process invocation and every parsed setting."""
+    resolved_args = {
+        name: str(value) if isinstance(value, Path) else value
+        for name, value in vars(args).items()
+    }
+    return {
+        "command": shlex.join([sys.executable, *sys.argv]),
+        "python_executable": sys.executable,
+        "argv": list(sys.argv),
+        "resolved_args": resolved_args,
     }
 
 
@@ -687,6 +725,8 @@ def main() -> None:
         )
     if args.references < 1:
         raise ValueError("references must be at least 1")
+    if args.reference_repeats < 1:
+        raise ValueError("--reference-repeats must be at least 1")
     if not 0.0 < args.selection_target_far < 1.0:
         raise ValueError("--selection-target-far must be strictly between 0 and 1")
     if args.eval_batch_size < 1:
@@ -902,6 +942,8 @@ def main() -> None:
                     batch_size=args.eval_batch_size,
                     workers=args.workers,
                     reference_selection=args.reference_selection,
+                    reference_repeats=args.reference_repeats,
+                    seed=args.seed,
                     ink=args.ink,
                 )
                 selection_value = validation_eer
@@ -1005,7 +1047,10 @@ def main() -> None:
                         "balance_datasets": args.balance_datasets,
                         "references": args.references,
                         "reference_selection": args.reference_selection,
+                        "reference_repeats": args.reference_repeats,
+                        "seed": args.seed,
                         "training_config": _training_config(args),
+                        "run_metadata": _run_metadata(args),
                         "hard_negative_bank": {
                             "refresh_epoch": last_hard_mining_epoch,
                             "skilled_candidates": (

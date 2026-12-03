@@ -33,7 +33,7 @@ cheque signature and one or more stored reference signatures.
 | 2.1 Artifact cleaning | Remove stamps, printed lines, and noise from the crop. | Upstream, outside this repo |
 | 2.2 Image preprocessing | Grayscale normalization, tight ink crop, aspect-aware resize to `384 × 192`. | Implemented in [`preprocessing/`](./preprocessing) |
 | 3. Deep metric learning | Train a ConvNeXt-Tiny Siamese encoder that outputs L2-normalized 512-D embeddings. | Implemented in [`training/`](./training) |
-| 4. Scoring & verification | Compare embeddings with cosine similarity; optionally fuse handcrafted geometric features; evaluate FAR / FRR / EER. | Implemented in [`training/evaluate.py`](./training/evaluate.py) and [`scoring/`](./scoring) |
+| 4. Scoring & verification | Compare embeddings with cosine similarity; optionally fuse handcrafted geometric features; evaluate FAR / FRR / EER. | Implemented in [`training/evaluate.py`](./training/evaluate.py), [`training/evaluate_multiref.py`](./training/evaluate_multiref.py), and [`scoring/`](./scoring) |
 
 ### Repository layout
 
@@ -59,11 +59,13 @@ Signature-Verification/
 │   ├── stage3_metric_learning.py    Model, dataset, PK batch sampler, triplet loss
 │   ├── train_siamese.py             Training CLI (two-phase warm-up + fine-tune)
 │   ├── evaluate.py                  FAR / FRR / EER on signer-disjoint splits
+│   ├── evaluate_multiref.py         Repeated random enrollment evaluation (N=1,2,3)
 │   └── fit_fusion.py                Fit a fusion config on the validation split
 ├── tests/
 │   ├── test_stage3_metric_learning.py   Focused tests for sampling and triplet mining
 │   ├── test_handcrafted_features.py     Tests for ink mask, thinning, and pair features
-│   └── test_score_fusion.py             Tests for fusion scoring and EER helpers
+│   ├── test_score_fusion.py             Tests for fusion scoring and EER helpers
+│   └── test_evaluate_multiref.py        Tests for seeded multi-reference evaluation
 ├── sample_images/         Two sample signature JPEGs used by the demo
 └── preprocessed_outputs/  Example Stage 2.2 outputs (grayscale and repeated-RGB PNGs)
 ```
@@ -86,10 +88,22 @@ Signature-Verification/
 3. **Score (stage 4).** At inference, the cheque signature and the stored references are
    embedded and compared by cosine similarity. `SiameseSignatureModel.compare` returns
    these pairwise similarities. Multiple references are aggregated (for example, averaged).
-4. **Evaluate.** `python -m training.evaluate` enrolls the first N genuine signatures of
-   each signer as references and reports FAR, FRR, and EER separately for genuine
-   queries, random forgeries, and skilled forgeries. The threshold is chosen at the EER
-   on the validation signers and applied unchanged to the test signers.
+4. **Evaluate.** `python -m training.evaluate` reports FAR, FRR, and EER using its
+   configured reference-selection mode. For repeated random enrollment at N=1, 2, and 3,
+   use `python -m training.evaluate_multiref`: it repeats enrollment draws with a fixed
+   seed, excludes every enrolled sample from genuine and random-impostor query pools,
+   reports skilled/random EER per dataset and pooled, and calibrates one threshold per N
+   from validation scores only before applying it unchanged to test.
+
+   ```bash
+   python -m training.evaluate_multiref \
+     --checkpoint checkpoints/stage3/best_model.pt \
+     --manifest training_clean/manifest_sigresize_split_v4.csv \
+     --image-root training_clean \
+     --already-preprocessed \
+     --reference-counts 1,2,3 --repeats 20 --seed 42 \
+     --report reports/multiref_evaluation.json
+   ```
 
 
 ### Quick start

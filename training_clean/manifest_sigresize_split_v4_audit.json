@@ -1,0 +1,63 @@
+{
+  "created_at_utc": "2026-12-02T17:12:51.183675+00:00",
+  "source_manifest": "/Users/yogesh/c0DE/Signature-Verification-FIRST-/training_clean/manifest_train_with_sigresize_v3.csv",
+  "output_manifest": "/Users/yogesh/c0DE/Signature-Verification-FIRST-/training_clean/manifest_sigresize_split_v4.csv",
+  "seed": 42,
+  "ratios": {
+    "train": 0.7,
+    "val": 0.15,
+    "test": 0.15
+  },
+  "sigresize_writers_by_split": {
+    "train": 81,
+    "val": 17,
+    "test": 17
+  },
+  "rows_and_writers_by_dataset_split": {
+    "BHSig260": {
+      "train": {
+        "rows": 8058,
+        "writers": 181
+      },
+      "val": {
+        "rows": 1739,
+        "writers": 38
+      },
+      "test": {
+        "rows": 1675,
+        "writers": 38
+      }
+    },
+    "CEDAR": {
+      "train": {
+        "rows": 1162,
+        "writers": 34
+      },
+      "val": {
+        "rows": 303,
+        "writers": 8
+      },
+      "test": {
+        "rows": 243,
+        "writers": 7
+      }
+    },
+    "SigResize": {
+      "train": {
+        "rows": 5589,
+        "writers": 81
+      },
+      "val": {
+        "rows": 1173,
+        "writers": 17
+      },
+      "test": {
+        "rows": 1173,
+        "writers": 17
+      }
+    }
+  },
+  "total_rows": 21115,
+  "writer_split_overlap": false,
+  "forgery_target_split_mismatches": 0
+}

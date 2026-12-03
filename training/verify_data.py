@@ -2,9 +2,9 @@
 
 Three independent layers, nothing is modified:
 
-1. manifest: required columns, no empty cells, no duplicate paths, case-insensitive
-   true/false booleans, signer-disjoint splits, per-split row and signer counts,
-   and a genuine plus a forgery for every signer
+1. manifest: required columns, corrected forgery target mappings (or legacy signer
+   labels), no duplicate paths, case-insensitive true/false booleans, writer-disjoint
+   splits, target-consistent splits, and expected per-split row and writer counts
 2. images: every row exists, decodes as uint8 grayscale 256x512, is not blank,
    has dark ink on a white background, and has an ink ratio inside a sane band
 3. augmentation: group-1 SignatureAugment over the train split only, checking
@@ -17,8 +17,8 @@ own folder unless ``--image-root`` overrides it; a path that escapes that root i
 reported as a failure rather than read.
 
 Usage:
-    python -m training.verify_data --manifest training_clean/manifest_clean.csv
-    python -m training.verify_data --manifest training_clean/manifest_clean.csv --skip-augment
+    python -m training.verify_data --manifest training_clean/manifest_sigresize_split_v4.csv
+    python -m training.verify_data --manifest training_clean/manifest_sigresize_split_v4.csv --skip-augment
 
 Exit code is 0 when every section passes and 1 otherwise.
 """
@@ -50,7 +50,7 @@ REQUIRED_COLUMNS = ("image_path", "signer_id", "is_forgery", "split", "dataset")
 VALID_SPLITS = ("train", "val", "test")
 VALID_BOOLEANS = ("true", "false")
 
-EXPECTED_ROWS = {"train": 14_401, "val": 3_114, "test": 3_033}
+EXPECTED_ROWS = {"train": 14_809, "val": 3_215, "test": 3_091}
 EXPECTED_SIGNERS = {"train": 296, "val": 63, "test": 62}
 
 
@@ -123,8 +123,13 @@ def _load(path: Path) -> np.ndarray:
     )
 
 
-def verify_manifest(manifest_path: Path) -> tuple[Section, list[dict[str, str]]]:
-    """Check the CSV contract and the signer-disjoint split bookkeeping."""
+def verify_manifest(
+    manifest_path: Path,
+    *,
+    expected_rows: dict[str, int] | None = EXPECTED_ROWS,
+    expected_signers: dict[str, int] | None = EXPECTED_SIGNERS,
+) -> tuple[Section, list[dict[str, str]]]:
+    """Check legacy or corrected labels and signer-disjoint split bookkeeping."""
     section = Section("manifest")
     if not manifest_path.is_file():
         section.fail(f"manifest not found: {manifest_path}")
@@ -143,17 +148,32 @@ def verify_manifest(manifest_path: Path) -> tuple[Section, list[dict[str, str]]]
         section.fail("manifest has no data rows")
         return section, []
 
+    mapping_columns = {"target_signer_id", "target_mapping_status"}
+    present_mapping_columns = mapping_columns.intersection(columns)
+    if present_mapping_columns and present_mapping_columns != mapping_columns:
+        section.fail("corrected manifest must contain both target mapping columns")
+        return section, rows
+    has_target_mapping = present_mapping_columns == mapping_columns
+
     signer_splits: dict[str, set[str]] = defaultdict(set)
+    genuine_by_split: dict[str, set[str]] = defaultdict(set)
+    forgery_targets: list[tuple[int, str, str]] = []
     genuine: Counter[str] = Counter()
     forgeries: Counter[str] = Counter()
     split_rows: Counter[str] = Counter()
     split_signers: dict[str, set[str]] = defaultdict(set)
     datasets: Counter[str] = Counter()
+    dataset_split_rows: Counter[tuple[str, str]] = Counter()
+    dataset_split_signers: dict[tuple[str, str], set[str]] = defaultdict(set)
     path_counts: Counter[str] = Counter()
 
     for line_number, row in enumerate(rows, start=2):
         values = {name: (row.get(name) or "").strip() for name in REQUIRED_COLUMNS}
-        empty = [name for name, value in values.items() if not value]
+        empty = [
+            name
+            for name, value in values.items()
+            if not value and name != "signer_id"
+        ]
         if empty:
             section.fail(f"row {line_number}: empty cell(s) in {', '.join(empty)}")
             continue
@@ -172,15 +192,50 @@ def verify_manifest(manifest_path: Path) -> tuple[Section, list[dict[str, str]]]
 
         split = split.lower()
         signer_id = values["signer_id"]
-        path_counts[values["image_path"]] += 1
-        signer_splits[signer_id].add(split)
-        split_rows[split] += 1
-        split_signers[split].add(signer_id)
-        datasets[values["dataset"]] += 1
-        if is_forgery == "true":
-            forgeries[signer_id] += 1
+        is_forgery = is_forgery == "true"
+        if is_forgery and has_target_mapping:
+            target_signer_id = (row.get("target_signer_id") or "").strip()
+            mapping_status = (row.get("target_mapping_status") or "").strip().lower()
+            if signer_id:
+                section.fail(
+                    f"row {line_number}: corrected forgery signer_id must be empty"
+                )
+                continue
+            if mapping_status != "verified":
+                section.fail(
+                    f"row {line_number}: corrected forgery target mapping "
+                    f"must be verified, got {mapping_status or '(empty)'}"
+                )
+                continue
+            if not target_signer_id:
+                section.fail(
+                    f"row {line_number}: verified forgery requires target_signer_id"
+                )
+                continue
+            effective_signer_id = target_signer_id
+            forgery_targets.append((line_number, target_signer_id, split))
         else:
-            genuine[signer_id] += 1
+            effective_signer_id = signer_id
+            if not effective_signer_id:
+                label = "forgery" if is_forgery else "genuine"
+                section.fail(
+                    f"row {line_number}: {label} row has no usable signer identity"
+                )
+                continue
+
+        path_counts[values["image_path"]] += 1
+        signer_splits[effective_signer_id].add(split)
+        split_rows[split] += 1
+        split_signers[split].add(effective_signer_id)
+        datasets[values["dataset"]] += 1
+        dataset_key = (values["dataset"], split)
+        dataset_split_rows[dataset_key] += 1
+        dataset_split_signers[dataset_key].add(effective_signer_id)
+        if is_forgery:
+            forgeries[effective_signer_id] += 1
+        else:
+            genuine_by_split[split].add(effective_signer_id)
+            genuine[effective_signer_id] += 1
 
     duplicates = [path for path, count in path_counts.items() if count > 1]
     for path in duplicates[:20]:
@@ -192,12 +247,24 @@ def verify_manifest(manifest_path: Path) -> tuple[Section, list[dict[str, str]]]
         if len(splits) > 1:
             section.fail(f"signer {signer_id} appears in multiple splits: {sorted(splits)}")
 
-    for split, expected in EXPECTED_ROWS.items():
-        if split_rows[split] != expected:
-            section.fail(f"{split} rows: {split_rows[split]}, expected {expected}")
-    for split, expected in EXPECTED_SIGNERS.items():
-        if len(split_signers[split]) != expected:
-            section.fail(f"{split} signers: {len(split_signers[split])}, expected {expected}")
+    for row_number, target_signer_id, split in forgery_targets:
+        if target_signer_id not in genuine_by_split[split]:
+            section.fail(
+                f"row {row_number}: forgery target {target_signer_id} "
+                f"has no genuine image in split {split}"
+            )
+
+    for split in VALID_SPLITS:
+        if expected_rows is not None:
+            expected = expected_rows.get(split)
+            if expected is not None and split_rows[split] != expected:
+                section.fail(f"{split} rows: {split_rows[split]}, expected {expected}")
+        if expected_signers is not None:
+            expected = expected_signers.get(split)
+            if expected is not None and len(split_signers[split]) != expected:
+                section.fail(
+                    f"{split} signers: {len(split_signers[split])}, expected {expected}"
+                )
 
     for signer_id in sorted(signer_splits):
         if genuine[signer_id] == 0:
@@ -216,6 +283,11 @@ def verify_manifest(manifest_path: Path) -> tuple[Section, list[dict[str, str]]]
         f"genuine {sum(genuine.values()):,} / forgery {sum(forgeries.values()):,}"
         f" | datasets: {dict(sorted(datasets.items()))}"
     )
+    for dataset, split in sorted(dataset_split_rows):
+        section.note(
+            f"{dataset}/{split}: {dataset_split_rows[(dataset, split)]:,} rows, "
+            f"{len(dataset_split_signers[(dataset, split)])} writers"
+        )
     section.note(
         f"genuine per signer: min {min(genuine.values()) if genuine else 'n/a'}"
         f" | forgeries per signer: min {min(forgeries.values()) if forgeries else 'n/a'}"

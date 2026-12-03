@@ -85,6 +85,38 @@ class NegativeLossConfigTests(unittest.TestCase):
         self.assertEqual(config["warmup_mining"], "semi-hard")
         self.assertEqual(config["fine_tune_mining"], "batch-hard")
 
+    def test_reference_repeat_settings_are_saved(self) -> None:
+        with mock.patch(
+            "sys.argv",
+            [
+                "train_siamese",
+                "--manifest",
+                "manifest.csv",
+                "--reference-selection",
+                "random",
+                "--reference-repeats",
+                "20",
+            ],
+        ):
+            args = train_siamese._parse_args()
+
+        config = train_siamese._training_config(args)
+        self.assertEqual(config["reference_selection"], "random")
+        self.assertEqual(config["reference_repeats"], 20)
+        self.assertEqual(config["seed"], 42)
+
+    def test_checkpoint_metadata_captures_command_and_resolved_settings(self) -> None:
+        with mock.patch(
+            "sys.argv",
+            ["train_siamese", "--manifest", "manifest.csv", "--seed", "17"],
+        ):
+            args = train_siamese._parse_args()
+            metadata = train_siamese._run_metadata(args)
+
+        self.assertIn("train_siamese --manifest manifest.csv --seed 17", metadata["command"])
+        self.assertEqual(metadata["resolved_args"]["manifest"], "manifest.csv")
+        self.assertEqual(metadata["resolved_args"]["seed"], 17)
+
     def test_mining_start_must_leave_an_epoch_to_use_the_bank(self) -> None:
         with mock.patch(
             "sys.argv",
@@ -503,6 +535,44 @@ class ValidationEerTests(unittest.TestCase):
         call_args, call_kwargs = metric.call_args
         self.assertEqual(call_args[2], REFERENCES)
         self.assertEqual(call_kwargs["reference_selection"], "first")
+
+    def test_selection_averages_seeded_reference_draws(self) -> None:
+        embeddings = _embeddings(forgeries_placed_on_their_signer=False)
+        records = _records()
+        with mock.patch.object(
+            train_siamese, "embed_records", return_value=embeddings
+        ), mock.patch.object(
+            train_siamese, "skilled_eer", side_effect=[0.1, 0.3, 0.5]
+        ) as metric:
+            value = train_siamese._validation_skilled_eer(
+                None,
+                records,
+                REFERENCES,
+                "cpu",
+                already_preprocessed=True,
+                image_height=256,
+                image_width=512,
+                batch_size=8,
+                reference_selection="random",
+                reference_repeats=3,
+                seed=42,
+            )
+
+        self.assertAlmostEqual(value, 0.3)
+        self.assertEqual(
+            [entry.kwargs["seed"] for entry in metric.call_args_list],
+            [
+                REFERENCES * 100_000 + 42,
+                REFERENCES * 100_000 + 43,
+                REFERENCES * 100_000 + 44,
+            ],
+        )
+        self.assertTrue(
+            all(
+                entry.kwargs["reference_selection"] == "random"
+                for entry in metric.call_args_list
+            )
+        )
 
     def test_passes_the_preprocessing_settings_to_the_embedding_pass(self) -> None:
         embeddings = _embeddings(forgeries_placed_on_their_signer=False)
