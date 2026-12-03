@@ -425,6 +425,10 @@ I did not attribute the difference to a single cause.
 
 ## Spatial-pyramid and separate-loss plan
 
+The Kaggle notebook has been simplified to one first experiment: spatial-pyramid pooling with
+separate skilled-forgery and random-impostor losses at 1:1 weighting. It does not run
+baseline, spatial-pyramid, or hard-negative-mining comparisons in the same job.
+
 The code now supports controlled experiments for two changes:
 
 ### Spatial-pyramid pooling
@@ -482,6 +486,22 @@ All experiments are to use:
 
 No result can be recorded for these experiments until the Kaggle checkpoints and
 reports exist.
+
+## Kaggle data readiness
+
+The v4 manifest is ready in
+[manifest_sigresize_split_v4.csv](training_clean/manifest_sigresize_split_v4.csv).
+It contains 21,115 rows and the required train/validation/test split.
+
+The local 256 x 512 preprocessed image folders were removed during cleanup. Before
+Kaggle training, attach either:
+
+- the extracted folder containing `manifest_sigresize_split_v4.csv` and the
+  `BHSig260`, `CEDAR`, and `SigResize` preprocessed folders; or
+- `training_clean_sigresize_split_v4.zip`, containing the same layout.
+
+Do not start this notebook with raw images using `--already-preprocessed`. The notebook
+expects fixed-height/fixed-width grayscale images matching its 256 x 512 contract.
 
 ## Verification of the codebase
 
