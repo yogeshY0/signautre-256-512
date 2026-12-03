@@ -344,8 +344,8 @@ def evaluate_splits(
     reference_counts: Sequence[int] = (1, 2, 3),
     repeats: int = 20,
     seed: int = 42,
-    target_far: float = 0.01,
-    target_frr: float = 0.10,
+    target_far: float | None = None,
+    target_frr: float | None = 0.10,
 ) -> dict[str, object]:
     """Evaluate repeated enrollment draws and calibrate only on validation scores."""
     if repeats < 1:
@@ -354,8 +354,10 @@ def evaluate_splits(
         raise ValueError("seed cannot be negative")
     if not reference_counts or any(count < 1 for count in reference_counts):
         raise ValueError("reference_counts must contain positive integers")
-    if not 0.0 < target_far < 1.0 or not 0.0 < target_frr < 1.0:
-        raise ValueError("target FAR and FRR must be strictly between 0 and 1")
+    if target_far is not None and not 0.0 < target_far < 1.0:
+        raise ValueError("target FAR must be strictly between 0 and 1")
+    if target_frr is not None and not 0.0 < target_frr < 1.0:
+        raise ValueError("target FRR must be strictly between 0 and 1")
     val_datasets = _validate_records(validation_records, reference_counts)
     test_datasets = _validate_records(test_records, reference_counts)
     dataset_names = sorted(set(val_datasets.values()) | set(test_datasets.values()))
@@ -372,7 +374,8 @@ def evaluate_splits(
             ),
             "random_query_dataset_grouping": "claimed/target writer dataset",
             "threshold_calibration": (
-                "validation only; maximum of skilled- and random-FAR thresholds"
+                "fixed-FAR validation calibration when target_far is provided; "
+                "otherwise the combined validation-EER threshold is used"
             ),
             "combined_eer_threshold_calibration": (
                 "validation only; EER threshold from pooled genuine and all negative scores"
@@ -407,12 +410,19 @@ def evaluate_splits(
                 for repeat in range(repeats)
             ]
 
-        threshold, calibration = _calibrate_threshold(
-            draws_by_split["val"], target_far
-        )
         combined_eer_threshold, combined_eer_calibration = (
             _calibrate_combined_eer_threshold(draws_by_split["val"])
         )
+        if target_far is None:
+            threshold = combined_eer_threshold
+            calibration = {
+                "calibration_mode": "combined_validation_eer",
+                **combined_eer_calibration,
+            }
+        else:
+            threshold, calibration = _calibrate_threshold(
+                draws_by_split["val"], target_far
+            )
         val_report = _split_report(draws_by_split["val"], threshold, dataset_names)
         test_report = _split_report(draws_by_split["test"], threshold, dataset_names)
         for split, split_report in (
@@ -441,17 +451,19 @@ def evaluate_splits(
             }
         test_aggregate = test_report["pooled"]["aggregated_draw_scores"]
         assert isinstance(test_aggregate, dict)
-        test_aggregate["targets_met"] = {
-            "skilled_far_at_or_below_target": (
-                float(test_aggregate["far_skilled_at_threshold"]) <= target_far
-            ),
-            "random_far_at_or_below_target": (
-                float(test_aggregate["far_random_at_threshold"]) <= target_far
-            ),
-            "frr_below_target": (
-                float(test_aggregate["frr_at_threshold"]) < target_frr
-            ),
-        }
+        if target_far is not None:
+            test_aggregate["targets_met"] = {
+                "skilled_far_at_or_below_target": (
+                    float(test_aggregate["far_skilled_at_threshold"]) <= target_far
+                ),
+                "random_far_at_or_below_target": (
+                    float(test_aggregate["far_random_at_threshold"]) <= target_far
+                ),
+                "frr_below_target": (
+                    target_frr is not None
+                    and float(test_aggregate["frr_at_threshold"]) < target_frr
+                ),
+            }
         results[str(count)] = {
             "draw_seeds": {
                 split: [
@@ -499,8 +511,18 @@ def main() -> None:
     parser.add_argument("--reference-counts", type=_parse_counts, default=[1, 2, 3])
     parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--target-far", type=float, default=0.01)
-    parser.add_argument("--target-frr", type=float, default=0.10)
+    parser.add_argument(
+        "--target-far",
+        type=float,
+        default=None,
+        help="Optional fixed-FAR calibration; omitted means combined validation-EER threshold.",
+    )
+    parser.add_argument(
+        "--target-frr",
+        type=float,
+        default=0.10,
+        help="Target FRR label used only in targets_met reporting.",
+    )
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=0)
@@ -510,8 +532,10 @@ def main() -> None:
         parser.error("--repeats and --batch-size must be positive; --workers cannot be negative")
     if args.seed < 0:
         parser.error("--seed cannot be negative")
-    if not 0.0 < args.target_far < 1.0 or not 0.0 < args.target_frr < 1.0:
-        parser.error("--target-far and --target-frr must be strictly between 0 and 1")
+    if args.target_far is not None and not 0.0 < args.target_far < 1.0:
+        parser.error("--target-far must be strictly between 0 and 1")
+    if not 0.0 < args.target_frr < 1.0:
+        parser.error("--target-frr must be strictly between 0 and 1")
 
     root = (args.image_root or args.manifest.parent).resolve()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)

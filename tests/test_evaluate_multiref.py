@@ -189,6 +189,27 @@ class RepeatedEvaluationTests(unittest.TestCase):
         ]["threshold"]
         self.assertEqual(first_eer_threshold, second_eer_threshold)
 
+    def test_omitting_target_far_uses_combined_validation_eer_threshold(self) -> None:
+        records = _records()
+        embeddings = _embeddings(len(records), 9)
+
+        report = evaluate_splits(
+            records,
+            records,
+            embeddings,
+            embeddings,
+            reference_counts=(1,),
+            repeats=3,
+            seed=10,
+            target_far=None,
+        )
+
+        result = report["by_reference_count"]["1"]
+        calibration = result["threshold_calibration"]
+        eer_threshold = result["combined_eer_threshold_calibration"]["threshold"]
+        self.assertEqual(calibration["calibration_mode"], "combined_validation_eer")
+        self.assertEqual(calibration["threshold"], eer_threshold)
+
     def test_rejects_writers_without_a_genuine_query_sample(self) -> None:
         records = _records()
         embeddings = _embeddings(len(records), 9)
