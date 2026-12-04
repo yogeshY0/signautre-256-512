@@ -825,6 +825,8 @@ def triplet_loss(
     per_anchor_losses: list[Tensor] = []
     selected_negative_values: list[Tensor] = []
     active_values: list[Tensor] = []
+    mined_skilled_anchor_count = 0
+    mined_random_anchor_count = 0
 
     for signer_value in torch.unique(signer_ids[anchors]).tolist():
         anchor_positions = torch.where(
@@ -835,14 +837,22 @@ def triplet_loss(
         candidate_distances = anchor_distances[anchor_positions]
 
         cached = []
+        cached_skilled = False
+        cached_random = False
         if hard_negative_bank is not None:
             skilled = hard_negative_bank.skilled_by_signer.get(int(signer_value))
             random = hard_negative_bank.random_by_signer.get(int(signer_value))
             if skilled is not None and skilled.numel():
                 cached.append(skilled.detach().to(embeddings.device, embeddings.dtype))
+                cached_skilled = True
             if random is not None and random.numel():
                 cached.append(random.detach().to(embeddings.device, embeddings.dtype))
+                cached_random = True
         if cached:
+            if cached_skilled:
+                mined_skilled_anchor_count += int(signer_anchors.numel())
+            if cached_random:
+                mined_random_anchor_count += int(signer_anchors.numel())
             cached_embeddings = torch.cat(cached, dim=0)
             cached_distances = torch.cdist(
                 embeddings[signer_anchors].float(),
@@ -910,6 +920,16 @@ def triplet_loss(
         "mean_positive": hardest_positive.mean().detach(),
         "mean_negative": all_selected_negatives.mean().detach(),
         "active_fraction": all_active.mean().detach(),
+        "anchors_with_mined_skilled": torch.tensor(
+            float(mined_skilled_anchor_count),
+            dtype=torch.float32,
+            device=embeddings.device,
+        ),
+        "anchors_with_mined_random": torch.tensor(
+            float(mined_random_anchor_count),
+            dtype=torch.float32,
+            device=embeddings.device,
+        ),
     }
 
 

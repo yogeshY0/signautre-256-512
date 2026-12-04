@@ -1039,6 +1039,8 @@ class HardNegativeBankTests(unittest.TestCase):
 
         self.assertTrue(torch.isfinite(loss).item())
         self.assertIn("mean_negative", metrics)
+        self.assertIn("anchors_with_mined_skilled", metrics)
+        self.assertIn("anchors_with_mined_random", metrics)
         loss.backward()
         self.assertIsNotNone(embeddings.grad)
 
