@@ -58,8 +58,6 @@ def _run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
 ) -> dict[str, float]:
     training = optimizer is not None
-    if negative_loss_mode == "baseline" and hard_negative_bank is not None:
-        raise ValueError("hard-negative mining requires separate negative-loss mode")
     if not training and hard_negative_bank is not None:
         raise ValueError("validation loss cannot use a training hard-negative bank")
     model.train(training)
@@ -112,6 +110,7 @@ def _run_epoch(
                 is_forgery,
                 margin=margin,
                 mining=mining,
+                hard_negative_bank=hard_negative_bank,
             )
         if negative_loss_mode == "separate":
             return separate_negative_triplet_loss(
@@ -748,8 +747,6 @@ def main() -> None:
         raise ValueError(
             "at least one of --skilled-loss-weight or --random-loss-weight must be positive"
         )
-    if args.hard_negative_mining and args.negative_loss_mode != "separate":
-        raise ValueError("--hard-negative-mining requires --negative-loss-mode separate")
     if args.hard_mining_top_k < 1:
         raise ValueError("--hard-mining-top-k must be positive")
     if args.hard_mining_refresh_epochs < 1:

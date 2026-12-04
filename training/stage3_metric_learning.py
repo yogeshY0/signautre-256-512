@@ -763,6 +763,7 @@ def triplet_loss(
     *,
     margin: float = 0.3,
     mining: MiningMode = "batch-hard",
+    hard_negative_bank: HardNegativeBank | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Compute triplet loss for genuine anchors and return detached diagnostics.
 
@@ -776,6 +777,22 @@ def triplet_loss(
         raise ValueError("embeddings and labels must have the same batch size")
     if mining not in {"semi-hard", "batch-hard"}:
         raise ValueError(f"unsupported mining mode: {mining}")
+    if hard_negative_bank is not None:
+        for category, candidates_by_signer in (
+            ("skilled", hard_negative_bank.skilled_by_signer),
+            ("random", hard_negative_bank.random_by_signer),
+        ):
+            for signer, candidates in candidates_by_signer.items():
+                if candidates.ndim != 2 or candidates.shape[1] != embeddings.shape[1]:
+                    raise ValueError(
+                        f"{category} hard-negative embeddings for signer {signer} "
+                        f"must have shape (N, {embeddings.shape[1]})"
+                    )
+                if not torch.isfinite(candidates).all().item():
+                    raise ValueError(
+                        f"{category} hard-negative embeddings for signer {signer} "
+                        "must be finite"
+                    )
 
     # Pairwise distances are used to select examples for each genuine anchor.
     distances = torch.cdist(embeddings.float(), embeddings.float(), p=2)
@@ -798,37 +815,101 @@ def triplet_loss(
         raise ValueError("each genuine anchor needs at least one valid negative")
 
     anchor_distances = distances[anchors]
-    # Batch-hard loss takes the farthest valid positive and closest valid negative.
     positive_distances = anchor_distances.masked_fill(~positive_mask, float("-inf"))
     hardest_positive = positive_distances.max(dim=1).values
-    negative_distances = anchor_distances.masked_fill(~negative_mask, float("inf"))
-    hardest_negative = negative_distances.min(dim=1).values
+    positive_by_record = torch.zeros(
+        len(signer_ids), dtype=hardest_positive.dtype, device=embeddings.device
+    )
+    positive_by_record[anchors] = hardest_positive
 
-    if mining == "semi-hard":
-        # Choose the nearest negative farther away than the hardest positive but
-        # still within the margin. Fall back to the hardest negative if none qualify.
-        semi_hard_mask = (
-            negative_mask
-            & (anchor_distances > hardest_positive[:, None])
-            & (anchor_distances < (hardest_positive + margin)[:, None])
-        )
-        semi_hard_distances = anchor_distances.masked_fill(
-            ~semi_hard_mask, float("inf")
-        )
-        selected_negative = torch.where(
-            semi_hard_mask.any(dim=1),
-            semi_hard_distances.min(dim=1).values,
-            hardest_negative,
-        )
-    else:
-        selected_negative = hardest_negative
+    per_anchor_losses: list[Tensor] = []
+    selected_negative_values: list[Tensor] = []
+    active_values: list[Tensor] = []
 
-    per_anchor_loss = F.relu(hardest_positive - selected_negative + margin)
+    for signer_value in torch.unique(signer_ids[anchors]).tolist():
+        anchor_positions = torch.where(
+            signer_ids[anchors].eq(signer_value)
+        )[0]
+        signer_anchors = anchors[anchor_positions]
+        local_mask = negative_mask[anchor_positions]
+        candidate_distances = anchor_distances[anchor_positions]
+
+        cached = []
+        if hard_negative_bank is not None:
+            skilled = hard_negative_bank.skilled_by_signer.get(int(signer_value))
+            random = hard_negative_bank.random_by_signer.get(int(signer_value))
+            if skilled is not None and skilled.numel():
+                cached.append(skilled.detach().to(embeddings.device, embeddings.dtype))
+            if random is not None and random.numel():
+                cached.append(random.detach().to(embeddings.device, embeddings.dtype))
+        if cached:
+            cached_embeddings = torch.cat(cached, dim=0)
+            cached_distances = torch.cdist(
+                embeddings[signer_anchors].float(),
+                cached_embeddings.float(),
+                p=2,
+            )
+            local_mask = torch.cat(
+                (
+                    local_mask,
+                    torch.ones_like(cached_distances, dtype=torch.bool),
+                ),
+                dim=1,
+            )
+            candidate_distances = torch.cat(
+                (candidate_distances, cached_distances),
+                dim=1,
+            )
+
+        available = local_mask.any(dim=1)
+        if not available.any():
+            continue
+        selected_anchors = signer_anchors[available]
+        selected_mask = local_mask[available]
+        selected_distances = candidate_distances[available]
+        selected_positive = positive_by_record[selected_anchors]
+        hardest_negative = selected_distances.masked_fill(
+            ~selected_mask, float("inf")
+        ).min(dim=1).values
+
+        if mining == "semi-hard":
+            semi_hard_mask = (
+                selected_mask
+                & (selected_distances > selected_positive[:, None])
+                & (
+                    selected_distances
+                    < (selected_positive + margin)[:, None]
+                )
+            )
+            semi_hard_distances = selected_distances.masked_fill(
+                ~semi_hard_mask, float("inf")
+            )
+            selected_negative = torch.where(
+                semi_hard_mask.any(dim=1),
+                semi_hard_distances.min(dim=1).values,
+                hardest_negative,
+            )
+        else:
+            selected_negative = hardest_negative
+
+        per_anchor_loss = F.relu(
+            selected_positive - selected_negative + margin
+        )
+        per_anchor_losses.append(per_anchor_loss)
+        selected_negative_values.append(selected_negative)
+        active_values.append((per_anchor_loss > 0).float())
+
+    if not per_anchor_losses:
+        raise ValueError("each genuine anchor needs at least one valid negative")
+
+    all_losses = torch.cat(per_anchor_losses)
+    all_selected_negatives = torch.cat(selected_negative_values)
+    all_active = torch.cat(active_values)
     # Metrics are detached so logging them does not retain the autograd graph.
-    return per_anchor_loss.mean(), {
+    return all_losses.mean(), {
         "mean_positive": hardest_positive.mean().detach(),
-        "mean_negative": selected_negative.mean().detach(),
-        "active_fraction": (per_anchor_loss > 0).float().mean().detach(),
+        "mean_negative": all_selected_negatives.mean().detach(),
+        "active_fraction": all_active.mean().detach(),
     }
 
 

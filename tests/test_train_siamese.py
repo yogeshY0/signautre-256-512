@@ -85,6 +85,30 @@ class NegativeLossConfigTests(unittest.TestCase):
         self.assertEqual(config["warmup_mining"], "semi-hard")
         self.assertEqual(config["fine_tune_mining"], "batch-hard")
 
+    def test_baseline_loss_can_enable_hard_negative_mining(self) -> None:
+        with mock.patch(
+            "sys.argv",
+            [
+                "train_siamese",
+                "--manifest",
+                "manifest.csv",
+                "--negative-loss-mode",
+                "baseline",
+                "--hard-negative-mining",
+                "--pooling-mode",
+                "spatial-pyramid",
+                "--hard-mining-top-k",
+                "5",
+            ],
+        ):
+            args = train_siamese._parse_args()
+
+        config = train_siamese._training_config(args)
+        self.assertEqual(config["negative_loss_mode"], "baseline")
+        self.assertTrue(config["hard_negative_mining"])
+        self.assertEqual(config["pooling_mode"], "spatial-pyramid")
+        self.assertEqual(config["hard_mining_top_k"], 5)
+
     def test_spatial_pyramid_settings_are_saved(self) -> None:
         with mock.patch(
             "sys.argv",

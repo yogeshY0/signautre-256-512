@@ -1010,6 +1010,38 @@ class HardNegativeBankTests(unittest.TestCase):
         for candidate in bank.random_by_signer[1]:
             self.assertTrue(any(torch.allclose(candidate, value) for value in genuine_a))
 
+    def test_baseline_triplet_loss_accepts_hard_negative_bank(self) -> None:
+        embeddings = torch.tensor(
+            [
+                [1.0, 0.0],
+                [0.99, 0.1],
+                [0.95, 0.3],
+                [0.98, 0.2],
+                [0.97, 0.24],
+                [-1.0, 0.0],
+            ],
+            requires_grad=True,
+        )
+        bank = build_hard_negative_bank(
+            self._training_records(),
+            embeddings.detach().numpy(),
+            {"a": 0, "b": 1},
+            top_k=2,
+        )
+        loss, metrics = triplet_loss(
+            embeddings,
+            torch.tensor([0, 0, 0, 1, 1, 1]),
+            torch.tensor([False, False, True, False, False, True]),
+            margin=0.3,
+            mining="batch-hard",
+            hard_negative_bank=bank,
+        )
+
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertIn("mean_negative", metrics)
+        loss.backward()
+        self.assertIsNotNone(embeddings.grad)
+
     def test_unverified_forgery_is_not_added_to_skilled_negative_bank(self) -> None:
         records = self._training_records() + [
             SignatureRecord(
